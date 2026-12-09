@@ -26,7 +26,8 @@ func main() {
 }
 
 func run() error {
-	placeholder, err := claude.Guard()
+	workspace := cmp.Or(os.Getenv("WORKSPACE"), "/data/workspace")
+	placeholder, err := claude.Guard(workspace)
 	if err != nil {
 		return err
 	}
@@ -45,7 +46,6 @@ func run() error {
 	if placeholder {
 		logger.Info("CLAUDE_CODE_OAUTH_TOKEN unset, using placeholder for egress gateway injection", "placeholder", claude.PlaceholderToken)
 	}
-	workspace := cmp.Or(os.Getenv("WORKSPACE"), "/data/workspace")
 	if err := os.MkdirAll(workspace, 0o755); err != nil {
 		return fmt.Errorf("create workspace: %w", err)
 	}

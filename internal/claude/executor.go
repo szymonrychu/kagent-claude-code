@@ -2,7 +2,6 @@ package claude
 
 import (
 	"bufio"
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -62,7 +61,11 @@ func (e *Executor) Execute(ctx context.Context, ec *a2asrv.ExecutorContext) iter
 		e.track(ec.TaskID, cancel)
 		defer e.track(ec.TaskID, nil)
 
-		args := []string{"-p", promptText(ec.Message), "--output-format", "stream-json", "--verbose", "--permission-mode", e.PermissionMode}
+		if _, err := Guard(e.Workspace); err != nil {
+			yield(e.status(ec, a2a.TaskStateFailed, "credential guard: "+err.Error()), nil)
+			return
+		}
+		args := []string{"-p", "--output-format", "stream-json", "--verbose", "--permission-mode", e.PermissionMode}
 		if id := e.Sessions.Get(ec.ContextID); id != "" {
 			args = append(args, "--resume", id)
 		}
@@ -71,8 +74,9 @@ func (e *Executor) Execute(ctx context.Context, ec *a2asrv.ExecutorContext) iter
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 		cmd.WaitDelay = 5 * time.Second
-		var stderr bytes.Buffer
-		cmd.Stderr = &stderr
+		cmd.Stdin = strings.NewReader(promptText(ec.Message)) // not argv: leading dashes, /proc cmdline, size limit
+		stderr := &tailBuffer{}
+		cmd.Stderr = stderr
 		stdout, err := cmd.StdoutPipe()
 		if err == nil {
 			err = cmd.Start()
@@ -81,6 +85,11 @@ func (e *Executor) Execute(ctx context.Context, ec *a2asrv.ExecutorContext) iter
 			yield(e.status(ec, a2a.TaskStateFailed, "start claude: "+err.Error()), nil)
 			return
 		}
+
+		defer func() { // reap on every exit, including a consumer that stopped reading
+			cancel()
+			_ = cmd.Wait()
+		}()
 
 		var failure, final, sessionID string
 		var done bool
@@ -109,8 +118,13 @@ func (e *Executor) Execute(ctx context.Context, ec *a2asrv.ExecutorContext) iter
 				}
 			}
 		}
+		canceled := runCtx.Err() != nil
+		if err := scanner.Err(); err != nil {
+			failure = cmp.Or(failure, "read claude output: "+err.Error())
+			cancel() // the pipe is no longer drained, so Wait would block
+		}
 		waitErr := cmd.Wait()
-		if runCtx.Err() != nil {
+		if canceled {
 			return // canceled by Cancel or the caller
 		}
 		if sessionID != "" {
@@ -119,7 +133,7 @@ func (e *Executor) Execute(ctx context.Context, ec *a2asrv.ExecutorContext) iter
 			}
 		}
 		if !done {
-			failure = cmp.Or(failure, fmt.Sprintf("claude exited without a result: %v %s", waitErr, tail(stderr.String())))
+			failure = cmp.Or(failure, fmt.Sprintf("claude exited without a result: %v %s", waitErr, stderr.b))
 		}
 		if failure != "" {
 			yield(e.status(ec, a2a.TaskStateFailed, failure), nil)
@@ -169,9 +183,13 @@ func promptText(m *a2a.Message) string {
 	return b.String()
 }
 
-func tail(s string) string {
-	if len(s) > 2000 {
-		return s[len(s)-2000:]
+// tailBuffer keeps only the last 2000 bytes written to it.
+type tailBuffer struct{ b []byte }
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.b = append(t.b, p...)
+	if len(t.b) > 2000 {
+		t.b = t.b[len(t.b)-2000:]
 	}
-	return s
+	return len(p), nil
 }

@@ -3,6 +3,7 @@ package claude
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"sync"
@@ -39,8 +40,9 @@ func (s *Sessions) Get(contextID string) string {
 func (s *Sessions) Put(contextID, sessionID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.ids[contextID] = sessionID
-	raw, err := json.Marshal(s.ids)
+	next := maps.Clone(s.ids)
+	next[contextID] = sessionID
+	raw, err := json.Marshal(next)
 	if err != nil {
 		return err
 	}
@@ -56,5 +58,9 @@ func (s *Sessions) Put(contextID, sessionID string) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), s.path)
+	if err := os.Rename(tmp.Name(), s.path); err != nil {
+		return err
+	}
+	s.ids = next
+	return nil
 }

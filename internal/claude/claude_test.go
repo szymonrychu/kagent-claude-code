@@ -23,6 +23,7 @@ func newExecutor(t *testing.T, state, stream string) *Executor {
 	fixture, _ := filepath.Abs(filepath.Join("testdata", stream))
 	t.Setenv("FAKE_STREAM", fixture)
 	t.Setenv("FAKE_ARGS", filepath.Join(state, "args"))
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
 	sessions, err := OpenSessions(filepath.Join(state, "sessions.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -33,7 +34,12 @@ func newExecutor(t *testing.T, state, stream string) *Executor {
 // send runs one message and returns the last status event.
 func send(t *testing.T, e *Executor, contextID string) *a2a.TaskStatusUpdateEvent {
 	t.Helper()
-	ec := &a2asrv.ExecutorContext{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi")), TaskID: a2a.NewTaskID(), ContextID: contextID}
+	return sendText(t, e, contextID, "hi")
+}
+
+func sendText(t *testing.T, e *Executor, contextID, text string) *a2a.TaskStatusUpdateEvent {
+	t.Helper()
+	ec := &a2asrv.ExecutorContext{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart(text)), TaskID: a2a.NewTaskID(), ContextID: contextID}
 	var last *a2a.TaskStatusUpdateEvent
 	for ev, err := range e.Execute(context.Background(), ec) {
 		if err != nil {
@@ -47,17 +53,19 @@ func send(t *testing.T, e *Executor, contextID string) *a2a.TaskStatusUpdateEven
 }
 
 func TestGuard(t *testing.T) {
-	for _, tc := range []struct{ name, env, value, settings, wantErr, wantToken string }{
+	for _, tc := range []struct{ name, env, value, settings, local, wantErr, wantToken string }{
 		{name: "api key", env: "ANTHROPIC_API_KEY", value: "x", wantErr: "ANTHROPIC_API_KEY"},
 		{name: "auth token", env: "ANTHROPIC_AUTH_TOKEN", value: "x", wantErr: "ANTHROPIC_AUTH_TOKEN"},
+		{name: "bedrock", env: "CLAUDE_CODE_USE_BEDROCK", value: "1", wantErr: "CLAUDE_CODE_USE_BEDROCK"},
 		{name: "api key helper", settings: `{"apiKeyHelper":"echo x"}`, wantErr: "apiKeyHelper"},
+		{name: "key in settings env block", local: `{"env":{"ANTHROPIC_API_KEY":"x"}}`, wantErr: "ANTHROPIC_API_KEY"},
 		{name: "placeholder", wantToken: PlaceholderToken},
 		{name: "own token kept", env: "CLAUDE_CODE_OAUTH_TOKEN", value: "real", wantToken: "real"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			t.Setenv("CLAUDE_CONFIG_DIR", dir)
-			for _, k := range []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"} {
+			for _, k := range append([]string{"CLAUDE_CODE_OAUTH_TOKEN"}, billingEnv...) {
 				t.Setenv(k, "")
 			}
 			if tc.env != "" {
@@ -68,7 +76,12 @@ func TestGuard(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			_, err := Guard()
+			if tc.local != "" {
+				if err := os.WriteFile(filepath.Join(dir, "settings.local.json"), []byte(tc.local), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err := Guard(t.TempDir())
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("err = %v, want %q", err, tc.wantErr)
@@ -98,6 +111,25 @@ func TestExecuteMapsStream(t *testing.T) {
 				t.Fatalf("got %v %q, want %v containing %q", last.Status.State, last.Status.Message.Parts[0].Text(), tc.state, tc.want)
 			}
 		})
+	}
+}
+
+func TestPromptGoesOnStdin(t *testing.T) {
+	state := t.TempDir()
+	sendText(t, newExecutor(t, state, "success.jsonl"), "ctx", "--resume x")
+	args, _ := os.ReadFile(filepath.Join(state, "args"))
+	stdin, _ := os.ReadFile(filepath.Join(state, "args.stdin"))
+	if strings.Contains(string(args), "--resume x") || string(stdin) != "--resume x" {
+		t.Fatalf("args = %q, stdin = %q", args, stdin)
+	}
+}
+
+func TestGuardRunsEveryTurn(t *testing.T) {
+	e := newExecutor(t, t.TempDir(), "success.jsonl")
+	t.Setenv("ANTHROPIC_API_KEY", "x")
+	last := send(t, e, "ctx")
+	if last.Status.State != a2a.TaskStateFailed || !strings.Contains(last.Status.Message.Parts[0].Text(), "ANTHROPIC_API_KEY") {
+		t.Fatalf("got %v", last.Status)
 	}
 }
 
