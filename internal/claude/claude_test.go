@@ -108,8 +108,8 @@ func TestExecuteMapsStream(t *testing.T) {
 		{"result-error.jsonl", "is_error", "", "sess-1", a2a.TaskStateFailed},
 		{"assistant-rate-limit.jsonl", "rate_limit", "", "sess-1", a2a.TaskStateFailed},
 		{"rate-limit-rejected.jsonl", "usage limit", "", "sess-1", a2a.TaskStateFailed},
-		{"result-error.jsonl", "next message starts a new session", "old", "", a2a.TaskStateFailed},
-		{"rate-limit-rejected.jsonl", "usage limit", "old", "sess-1", a2a.TaskStateFailed},
+		{"no-output.jsonl", "next message starts a new session", "old", "", a2a.TaskStateFailed},
+		{"result-error.jsonl", "is_error", "old", "sess-1", a2a.TaskStateFailed},
 	} {
 		t.Run(tc.stream+"/"+tc.prior, func(t *testing.T) {
 			e := newExecutor(t, t.TempDir(), tc.stream)

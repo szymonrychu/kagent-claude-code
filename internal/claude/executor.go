@@ -94,7 +94,7 @@ func (e *Executor) Execute(ctx context.Context, ec *a2asrv.ExecutorContext) iter
 		}()
 
 		var failure, final, sessionID string
-		var done, rateLimited bool
+		var done, sawSession bool
 		scanner := bufio.NewScanner(stdout)
 		scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
 		for scanner.Scan() {
@@ -102,12 +102,11 @@ func (e *Executor) Execute(ctx context.Context, ec *a2asrv.ExecutorContext) iter
 			if json.Unmarshal(scanner.Bytes(), &l) != nil {
 				continue
 			}
+			sawSession = sawSession || l.SessionID != ""
 			switch {
 			case l.Type == "rate_limit_event" && l.RateLimitInfo.Status == "rejected":
-				rateLimited = true
 				failure = cmp.Or(failure, "claude usage limit reached (rate_limit_event rejected, "+l.RateLimitInfo.RateLimitType+")")
 			case l.Type == "assistant" && l.Error != "":
-				rateLimited = rateLimited || l.Error == "rate_limit"
 				failure = cmp.Or(failure, "claude API error: "+l.Error)
 			case l.Type == "assistant":
 				for _, c := range l.Message.Content {
@@ -136,7 +135,7 @@ func (e *Executor) Execute(ctx context.Context, ec *a2asrv.ExecutorContext) iter
 			failure = cmp.Or(failure, fmt.Sprintf("claude exited without a result: %v %s", waitErr, stderr.b))
 		}
 		switch {
-		case failure != "" && resumeID != "" && !rateLimited:
+		case resumeID != "" && !done && !sawSession: // resume itself failed; any other failure keeps the session
 			if err := e.Sessions.Delete(ec.ContextID); err != nil {
 				slog.Error("drop stale session", "error", err)
 			}
