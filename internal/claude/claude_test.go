@@ -2,11 +2,15 @@ package claude
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
@@ -97,20 +101,65 @@ func TestGuard(t *testing.T) {
 
 func TestExecuteMapsStream(t *testing.T) {
 	for _, tc := range []struct {
-		stream, want string
-		state        a2a.TaskState
+		stream, want, prior, wantSession string
+		state                            a2a.TaskState
 	}{
-		{"success.jsonl", "hello", a2a.TaskStateCompleted},
-		{"result-error.jsonl", "is_error", a2a.TaskStateFailed},
-		{"assistant-rate-limit.jsonl", "rate_limit", a2a.TaskStateFailed},
-		{"rate-limit-rejected.jsonl", "usage limit", a2a.TaskStateFailed},
+		{"success.jsonl", "hello", "", "sess-1", a2a.TaskStateCompleted},
+		{"result-error.jsonl", "is_error", "", "sess-1", a2a.TaskStateFailed},
+		{"assistant-rate-limit.jsonl", "rate_limit", "", "sess-1", a2a.TaskStateFailed},
+		{"rate-limit-rejected.jsonl", "usage limit", "", "sess-1", a2a.TaskStateFailed},
+		{"result-error.jsonl", "next message starts a new session", "old", "", a2a.TaskStateFailed},
+		{"rate-limit-rejected.jsonl", "usage limit", "old", "sess-1", a2a.TaskStateFailed},
 	} {
-		t.Run(tc.stream, func(t *testing.T) {
-			last := send(t, newExecutor(t, t.TempDir(), tc.stream), "ctx")
+		t.Run(tc.stream+"/"+tc.prior, func(t *testing.T) {
+			e := newExecutor(t, t.TempDir(), tc.stream)
+			if tc.prior != "" {
+				if err := e.Sessions.Put("ctx", tc.prior); err != nil {
+					t.Fatal(err)
+				}
+			}
+			last := send(t, e, "ctx")
+			if got := e.Sessions.Get("ctx"); got != tc.wantSession {
+				t.Fatalf("session = %q, want %q", got, tc.wantSession)
+			}
 			if last.Status.State != tc.state || !strings.Contains(last.Status.Message.Parts[0].Text(), tc.want) {
 				t.Fatalf("got %v %q, want %v containing %q", last.Status.State, last.Status.Message.Parts[0].Text(), tc.state, tc.want)
 			}
 		})
+	}
+}
+
+func TestCancelKillsSubprocess(t *testing.T) {
+	state := t.TempDir()
+	e := newExecutor(t, state, "success.jsonl")
+	t.Setenv("FAKE_SLEEP", "1")
+	ec := &a2asrv.ExecutorContext{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi")), TaskID: a2a.NewTaskID(), ContextID: "ctx"}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for _, _ = range e.Execute(context.Background(), ec) {
+		}
+	}()
+	var pid int
+	for range 200 {
+		raw, _ := os.ReadFile(filepath.Join(state, "args.pid"))
+		if pid, _ = strconv.Atoi(strings.TrimSpace(string(raw))); pid > 0 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if pid == 0 {
+		t.Fatal("fake claude never started")
+	}
+	for _, _ = range e.Cancel(context.Background(), ec) {
+	}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("turn still running after Cancel")
+	}
+	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("subprocess %d alive after Cancel: %v", pid, err)
 	}
 }
 

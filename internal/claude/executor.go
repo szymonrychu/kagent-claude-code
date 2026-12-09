@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"iter"
+	"log/slog"
 	"os/exec"
 	"strings"
 	"sync"
@@ -66,8 +67,9 @@ func (e *Executor) Execute(ctx context.Context, ec *a2asrv.ExecutorContext) iter
 			return
 		}
 		args := []string{"-p", "--output-format", "stream-json", "--verbose", "--permission-mode", e.PermissionMode}
-		if id := e.Sessions.Get(ec.ContextID); id != "" {
-			args = append(args, "--resume", id)
+		resumeID := e.Sessions.Get(ec.ContextID)
+		if resumeID != "" {
+			args = append(args, "--resume", resumeID)
 		}
 		cmd := exec.CommandContext(runCtx, e.Bin, args...)
 		cmd.Dir = e.Workspace
@@ -92,7 +94,7 @@ func (e *Executor) Execute(ctx context.Context, ec *a2asrv.ExecutorContext) iter
 		}()
 
 		var failure, final, sessionID string
-		var done bool
+		var done, rateLimited bool
 		scanner := bufio.NewScanner(stdout)
 		scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
 		for scanner.Scan() {
@@ -102,8 +104,10 @@ func (e *Executor) Execute(ctx context.Context, ec *a2asrv.ExecutorContext) iter
 			}
 			switch {
 			case l.Type == "rate_limit_event" && l.RateLimitInfo.Status == "rejected":
+				rateLimited = true
 				failure = cmp.Or(failure, "claude usage limit reached (rate_limit_event rejected, "+l.RateLimitInfo.RateLimitType+")")
 			case l.Type == "assistant" && l.Error != "":
+				rateLimited = rateLimited || l.Error == "rate_limit"
 				failure = cmp.Or(failure, "claude API error: "+l.Error)
 			case l.Type == "assistant":
 				for _, c := range l.Message.Content {
@@ -125,15 +129,22 @@ func (e *Executor) Execute(ctx context.Context, ec *a2asrv.ExecutorContext) iter
 		}
 		waitErr := cmd.Wait()
 		if canceled {
-			return // canceled by Cancel or the caller
-		}
-		if sessionID != "" {
-			if err := e.Sessions.Put(ec.ContextID, sessionID); err != nil {
-				failure = cmp.Or(failure, "record session: "+err.Error())
-			}
+			yield(a2a.NewStatusUpdateEvent(ec, a2a.TaskStateCanceled, nil), nil) // Cancel was not the trigger: close the task anyway
+			return
 		}
 		if !done {
 			failure = cmp.Or(failure, fmt.Sprintf("claude exited without a result: %v %s", waitErr, stderr.b))
+		}
+		switch {
+		case failure != "" && resumeID != "" && !rateLimited:
+			if err := e.Sessions.Delete(ec.ContextID); err != nil {
+				slog.Error("drop stale session", "error", err)
+			}
+			failure += " (session could not be resumed; next message starts a new session)"
+		case sessionID != "":
+			if err := e.Sessions.Put(ec.ContextID, sessionID); err != nil {
+				slog.Error("record session", "error", err) // the answer is still good
+			}
 		}
 		if failure != "" {
 			yield(e.status(ec, a2a.TaskStateFailed, failure), nil)

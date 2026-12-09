@@ -38,10 +38,19 @@ func (s *Sessions) Get(contextID string) string {
 
 // Put records sessionID for contextID and writes the file atomically (temp file + rename).
 func (s *Sessions) Put(contextID, sessionID string) error {
+	return s.update(func(m map[string]string) { m[contextID] = sessionID })
+}
+
+// Delete forgets contextID the same way.
+func (s *Sessions) Delete(contextID string) error {
+	return s.update(func(m map[string]string) { delete(m, contextID) })
+}
+
+func (s *Sessions) update(change func(map[string]string)) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	next := maps.Clone(s.ids)
-	next[contextID] = sessionID
+	change(next)
 	raw, err := json.Marshal(next)
 	if err != nil {
 		return err
