@@ -55,7 +55,9 @@ jobs:
           HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
         run: |
           echo "$HARBOR_PASSWORD" | regctl registry login "$HARBOR_URL" -u "$HARBOR_USERNAME" --pass-stdin
-          # Cloudflare in front of Harbor answers 413 above 100MB, so upload in 50MB chunks.
-          regctl registry set "$HARBOR_URL" --blob-chunk 52428800 --blob-max 52428800
+          # Cloudflare in front of Harbor answers 413 above 100MB and 524 when a request runs past its
+          # 100s origin timeout. Upload runs ~300KB/s (observed 2026-12-09), so 50MB chunks time out:
+          # use 10MB chunks. blob-max is also 10MB so no larger blob goes up as one request.
+          regctl registry set "$HARBOR_URL" --blob-chunk 10485760 --blob-max 10485760
           docker save "$IMAGE:candidate" -o image.tar
           regctl image import "$IMAGE:${GITHUB_SHA::7}" image.tar
