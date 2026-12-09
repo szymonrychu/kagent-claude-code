@@ -1,1 +1,91 @@
 # kagent-claude-code
+
+Claude Code as a kagent 1.x bring-your-own (BYO) A2A agent. One Go binary built on kagent's
+`go/adk/pkg/app` serves gRPC A2A on `:80` (readiness on `:8081`) and runs `claude -p` per A2A
+message on a Claude subscription token, resuming sessions by contextId.
+
+## Policy guard
+
+Single owner only. The agent runs the owner's own subscription token for the owner's own use.
+Never expose it to other users or tenants and never route other people's requests through it
+(Anthropic's terms forbid intermediating plan credentials). Keep the kagent UI internal.
+
+## Credential path
+
+The binary starts `claude` with `CLAUDE_CODE_OAUTH_TOKEN=kagent-credential-injected`. An
+EgressPolicy makes the kagent egress gateway replace the `Authorization` header with
+`Bearer <real token>` from a Secret, so the real token never enters the pod env or snapshots. Bind
+no ModelConfig (it would inject `ANTHROPIC_API_KEY`). The binary exits non-zero at start if
+`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `apiKeyHelper` is set.
+
+## Configuration
+
+| Env | Default | Meaning |
+|-----|---------|---------|
+| `STATE_DIR` | `/data` | holds `sessions.json` (contextId to claude session id) |
+| `WORKSPACE` | `/data/workspace` | claude working directory |
+| `CLAUDE_BIN` | `claude` | claude CLI path |
+| `PERMISSION_MODE` | `bypassPermissions` | claude permission mode |
+| `PORT` | agent config, else `80` | gRPC A2A port |
+| `HOME`, `CLAUDE_CONFIG_DIR` | `/data`, `/data/claude` | image defaults; only `/data` survives Actor resume |
+
+The image runs as uid 1000, sets `DISABLE_AUTOUPDATER=1`, and its entrypoint seeds
+`$CLAUDE_CONFIG_DIR/.claude.json` with `{"hasCompletedOnboarding": true}` when missing (on the
+volume, since a baked copy would be hidden by the `/data` mount).
+
+## Example manifests (not applied by this repo)
+
+```yaml
+apiVersion: api.kagent.dev/v1alpha3
+kind: EgressPolicy
+metadata: {name: claude-oauth, namespace: agents}
+spec:
+  destinations:
+    - origin: https://api.anthropic.com
+      authentication:
+        header: Authorization
+        prefix: "Bearer "
+        secretKeyRef: {name: agents-orchestrator-claude, key: CLAUDE_CODE_OAUTH_TOKEN}
+---
+apiVersion: api.kagent.dev/v1alpha3
+kind: Harness
+metadata: {name: claude-code, namespace: agents}
+spec:
+  type: byo
+  workload:
+    # Harbor semver tag plus digest; the CRD requires @sha256 (resolve with `regctl image digest`).
+    image: harbor.szymonrichert.pl/containers/kagent-claude-code:0.1.0@sha256:<digest>
+  env:
+    - {name: DISABLE_AUTOUPDATER, value: "1"}
+    - {name: CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, value: "1"}
+---
+apiVersion: api.kagent.dev/v1alpha3
+kind: AgentTemplate
+metadata: {name: claude-code, namespace: agents}
+spec:
+  type: byo
+  harnessRef: {name: claude-code}   # no ModelConfig on purpose
+---
+apiVersion: api.kagent.dev/v1alpha3
+kind: Agent
+metadata: {name: claude-code, namespace: agents}
+spec:
+  templateRef: {name: claude-code}
+  egressPolicyRefs: [{name: claude-oauth}]
+```
+
+Field names follow the kagent 1.x research notes; verify against the installed CRDs before applying.
+The Secret must live in the EgressPolicy namespace and the Substrate credential provider must be
+granted that namespace.
+
+## Develop and release
+
+    mise run lint
+    mise run test
+    mise run build
+
+CI (`ci.yml`) lints and tests on PRs and main. `build.yml` builds the image on PRs, smoke tests it
+(`scripts/smoke.sh`) and, on main, pushes `harbor.szymonrichert.pl/containers/kagent-claude-code:<short sha>`.
+To release, add a `## vX.Y.Z - date` section at the top of `CHANGELOG.md` in a PR and merge it:
+`release.yml` then tags the commit and retags the built image as `X.Y.Z` and `latest`. Never push
+a tag by hand; deploy only the `X.Y.Z@sha256` form.
