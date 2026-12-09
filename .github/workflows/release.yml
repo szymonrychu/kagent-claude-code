@@ -1,0 +1,78 @@
+name: release
+
+# After build succeeds on main: when the newest CHANGELOG "## vX.Y.Z" has no tag yet, create the
+# tag on that exact commit and retag the already built Harbor image (short sha) as X.Y.Z and
+# latest. Never push a tag by hand.
+on:
+  workflow_run:
+    workflows: [build]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  HARBOR_URL: harbor.szymonrichert.pl
+  IMAGE: harbor.szymonrichert.pl/containers/kagent-claude-code
+
+jobs:
+  release:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # push the tag, create the GitHub release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+      - name: Tag and retag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+          HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+        run: |
+          top=$(grep -m1 '^## ' CHANGELOG.md || true)
+          tag=$(printf '%s\n' "$top" | sed -n 's/^## \(v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)\( .*\)\?$/\1/p')
+          case "$top" in "## Unreleased"*) echo "top CHANGELOG section is Unreleased, nothing to tag"; exit 0;; esac
+          [ -n "$tag" ] || { echo "::error::top CHANGELOG heading is not '## vX.Y.Z': '$top'" >&2; exit 1; }
+          tagged=false
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            tagged=true
+            git fetch --force origin "refs/tags/$tag:refs/tags/$tag"
+            # Only the tagged commit may complete the release; later main pushes with the same CHANGELOG top are done.
+            [ "$(git rev-list -n1 "$tag")" = "$SHA" ] || { echo "$tag already released"; exit 0; }
+          fi
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "$SHA" origin/main || { echo "$SHA is not on main" >&2; exit 1; }
+          echo "$HARBOR_PASSWORD" | regctl registry login "$HARBOR_URL" -u "$HARBOR_USERNAME" --pass-stdin
+          src="$IMAGE:${SHA::7}"
+          regctl image digest "$src" >/dev/null || { echo "::error::$src not in Harbor; main build must finish first" >&2; exit 1; }
+          # Never move an existing X.Y.Z: allowed only when it already is this exact image.
+          want=$(regctl image digest "$src")
+          # A lookup failure counts as missing only when the tag is truly absent; other errors fail the job.
+          have=
+          tags=$(regctl tag ls "$IMAGE")
+          if grep -qxF "${tag#v}" <<<"$tags"; then
+            have=$(regctl image digest "$IMAGE:${tag#v}")
+            [ "$have" = "$want" ] || { echo "::error::$IMAGE:${tag#v} exists with $have, not $want; refusing to retag" >&2; exit 1; }
+          fi
+          # Each step is skipped when already done, so a re-run after a partial failure completes it.
+          if [ "$tagged" = false ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$tag" -m "$tag" "$SHA"
+            git push origin "refs/tags/$tag"
+          fi
+          [ "${have:-}" = "$want" ] || regctl image copy "$src" "$IMAGE:${tag#v}"
+          regctl image copy "$src" "$IMAGE:latest"
+          gh release view "$tag" >/dev/null 2>&1 || \
+            gh release create "$tag" --title "$tag" --notes "Image: $IMAGE:${tag#v} ($want)"
