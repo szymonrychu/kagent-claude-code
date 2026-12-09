@@ -51,32 +51,39 @@ apiVersion: api.kagent.dev/v1alpha3
 kind: Harness
 metadata: {name: claude-code, namespace: agents}
 spec:
-  type: byo
+  byo: {}
   workload:
     # Harbor semver tag plus digest; the CRD requires @sha256 (resolve with `regctl image digest`).
     image: harbor.szymonrichert.pl/containers/kagent-claude-code:0.1.0@sha256:<digest>
+    command: ["/usr/local/bin/entrypoint.sh"]
   env:
     - {name: DISABLE_AUTOUPDATER, value: "1"}
     - {name: CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, value: "1"}
+  substrate:
+    workerPoolRef: {name: <worker-pool>}   # WorkerPool in the same namespace
+    snapshotPolicy: {location: <snapshot-location>}   # no whitespace
 ---
 apiVersion: api.kagent.dev/v1alpha3
 kind: AgentTemplate
 metadata: {name: claude-code, namespace: agents}
-spec:
-  type: byo
-  harnessRef: {name: claude-code}   # no ModelConfig on purpose
+spec: {}   # no modelConfig on purpose
 ---
 apiVersion: api.kagent.dev/v1alpha3
 kind: Agent
 metadata: {name: claude-code, namespace: agents}
 spec:
-  templateRef: {name: claude-code}
+  template:
+    ref: {name: claude-code}
+  harnessRef: {name: claude-code}
   egressPolicyRefs: [{name: claude-oauth}]
 ```
 
-Field names follow the kagent 1.x research notes; verify against the installed CRDs before applying.
-The Secret must live in the EgressPolicy namespace and the Substrate credential provider must be
+Fields follow the kagent v1.0.1 `v1alpha3` types. The Secret must live in the EgressPolicy namespace and the Substrate credential provider must be
 granted that namespace.
+
+kagent 1.x needs gRPC on port 80 while the container runs as uid 1000, so the binary carries the
+`cap_net_bind_service` file capability. The pod must not drop `NET_BIND_SERVICE` (do not use
+`drop: [ALL]` without adding it back) and must not set `allowPrivilegeEscalation: false`.
 
 ## Develop and release
 
@@ -84,8 +91,8 @@ granted that namespace.
     mise run test
     mise run build
 
-CI (`ci.yml`) lints and tests on PRs and main. `build.yml` builds the image on PRs, smoke tests it
-(`scripts/smoke.sh`) and, on main, pushes `harbor.szymonrichert.pl/containers/kagent-claude-code:<short sha>`.
+`build.yml` lints and tests on PRs and main; the image job runs only after both pass, builds the
+image, smoke tests it (`scripts/smoke.sh`) and, on main, pushes `harbor.szymonrichert.pl/containers/kagent-claude-code:<short sha>`.
 To release, add a `## vX.Y.Z - date` section at the top of `CHANGELOG.md` in a PR and merge it:
 `release.yml` then tags the commit and retags the built image as `X.Y.Z` and `latest`. Never push
 a tag by hand; deploy only the `X.Y.Z@sha256` form.
