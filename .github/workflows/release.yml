@@ -60,7 +60,8 @@ jobs:
           want=$(regctl image digest "$src")
           # A lookup failure counts as missing only when the tag is truly absent; other errors fail the job.
           have=
-          if regctl tag ls "$IMAGE" | grep -qxF "${tag#v}"; then
+          tags=$(regctl tag ls "$IMAGE")
+          if grep -qxF "${tag#v}" <<<"$tags"; then
             have=$(regctl image digest "$IMAGE:${tag#v}")
             [ "$have" = "$want" ] || { echo "::error::$IMAGE:${tag#v} exists with $have, not $want; refusing to retag" >&2; exit 1; }
           fi
