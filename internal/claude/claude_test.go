@@ -137,7 +137,8 @@ func TestCancelKillsSubprocess(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for _, _ = range e.Execute(context.Background(), ec) {
+		for _, err := range e.Execute(context.Background(), ec) {
+			_ = err
 		}
 	}()
 	var pid int
@@ -151,7 +152,8 @@ func TestCancelKillsSubprocess(t *testing.T) {
 	if pid == 0 {
 		t.Fatal("fake claude never started")
 	}
-	for _, _ = range e.Cancel(context.Background(), ec) {
+	for _, err := range e.Cancel(context.Background(), ec) {
+		_ = err
 	}
 	select {
 	case <-done:
