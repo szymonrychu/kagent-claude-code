@@ -44,9 +44,8 @@ jobs:
           tag=$(printf '%s\n' "$top" | sed -n 's/^## \(v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)\( .*\)\?$/\1/p')
           case "$top" in "## Unreleased"*) echo "top CHANGELOG section is Unreleased, nothing to tag"; exit 0;; esac
           [ -n "$tag" ] || { echo "::error::top CHANGELOG heading is not '## vX.Y.Z': '$top'" >&2; exit 1; }
-          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
-            echo "$tag already tagged, nothing to do"; exit 0
-          fi
+          tagged=false
+          git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null && tagged=true
           git fetch --no-tags origin main
           git merge-base --is-ancestor "$SHA" origin/main || { echo "$SHA is not on main" >&2; exit 1; }
           echo "$HARBOR_PASSWORD" | regctl registry login "$HARBOR_URL" -u "$HARBOR_USERNAME" --pass-stdin
@@ -57,11 +56,14 @@ jobs:
           if have=$(regctl image digest "$IMAGE:${tag#v}" 2>/dev/null) && [ -n "$have" ]; then
             [ "$have" = "$want" ] || { echo "::error::$IMAGE:${tag#v} exists with $have, not $want; refusing to retag" >&2; exit 1; }
           fi
-          # Git tag first: a failure after this point is retried safely (same digest check above).
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "$tag" -m "$tag" "$SHA"
-          git push origin "refs/tags/$tag"
-          regctl image copy "$src" "$IMAGE:${tag#v}"
+          # Each step is skipped when already done, so a re-run after a partial failure completes it.
+          if [ "$tagged" = false ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$tag" -m "$tag" "$SHA"
+            git push origin "refs/tags/$tag"
+          fi
+          [ "${have:-}" = "$want" ] || regctl image copy "$src" "$IMAGE:${tag#v}"
           regctl image copy "$src" "$IMAGE:latest"
-          gh release create "$tag" --title "$tag" --notes "Image: $IMAGE:${tag#v} ($(regctl image digest "$IMAGE:${tag#v}"))"
+          gh release view "$tag" >/dev/null 2>&1 || \
+            gh release create "$tag" --title "$tag" --notes "Image: $IMAGE:${tag#v} ($want)"

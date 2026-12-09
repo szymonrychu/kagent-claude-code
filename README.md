@@ -81,9 +81,12 @@ spec:
 Fields follow the kagent v1.0.1 `v1alpha3` types. The Secret must live in the EgressPolicy namespace and the Substrate credential provider must be
 granted that namespace.
 
-kagent 1.x needs gRPC on port 80 while the container runs as uid 1000, so the binary carries the
-`cap_net_bind_service` file capability. The pod must not drop `NET_BIND_SERVICE` (do not use
-`drop: [ALL]` without adding it back) and must not set `allowPrivilegeEscalation: false`.
+kagent 1.x needs gRPC on port 80 while the container runs as uid 1000. Binding :80 as uid 1000
+needs one of: (a) the `cap_net_bind_service` file capability on the binary, which only works if the
+pod allows privilege escalation (no `allowPrivilegeEscalation: false`, so no `no_new_privs`) and
+keeps `NET_BIND_SERVICE` in its bounding set (not `drop: [ALL]`); or (b) the pod sysctl
+`net.ipv4.ip_unprivileged_port_start=0`. Whether kagent Substrate Actors allow either is to be
+verified in the cluster follow-up spec.
 
 ## Develop and release
 
