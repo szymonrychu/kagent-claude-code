@@ -1,0 +1,177 @@
+package claude
+
+import (
+	"bufio"
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json"
+	"fmt"
+	"iter"
+	"os/exec"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2asrv"
+)
+
+// Executor runs one `claude -p` subprocess per A2A message and maps its stream-json output to A2A events.
+type Executor struct {
+	Bin            string
+	Workspace      string
+	PermissionMode string
+	Sessions       *Sessions
+
+	mu      sync.Mutex
+	running map[a2a.TaskID]context.CancelFunc
+}
+
+// streamLine holds the stream-json fields the executor keys on.
+type streamLine struct {
+	Type      string `json:"type"`
+	SessionID string `json:"session_id"`
+	Error     string `json:"error"`
+	IsError   bool   `json:"is_error"`
+	Result    string `json:"result"`
+	Message   struct {
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	} `json:"message"`
+	RateLimitInfo struct {
+		Status        string `json:"status"`
+		RateLimitType string `json:"rateLimitType"`
+	} `json:"rate_limit_info"`
+}
+
+// Execute implements a2asrv.AgentExecutor.
+func (e *Executor) Execute(ctx context.Context, ec *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+	return func(yield func(a2a.Event, error) bool) {
+		if ec.StoredTask == nil && !yield(a2a.NewSubmittedTask(ec, ec.Message), nil) {
+			return
+		}
+		if !yield(a2a.NewStatusUpdateEvent(ec, a2a.TaskStateWorking, nil), nil) {
+			return
+		}
+		runCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		e.track(ec.TaskID, cancel)
+		defer e.track(ec.TaskID, nil)
+
+		args := []string{"-p", promptText(ec.Message), "--output-format", "stream-json", "--verbose", "--permission-mode", e.PermissionMode}
+		if id := e.Sessions.Get(ec.ContextID); id != "" {
+			args = append(args, "--resume", id)
+		}
+		cmd := exec.CommandContext(runCtx, e.Bin, args...)
+		cmd.Dir = e.Workspace
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+		cmd.WaitDelay = 5 * time.Second
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		stdout, err := cmd.StdoutPipe()
+		if err == nil {
+			err = cmd.Start()
+		}
+		if err != nil {
+			yield(e.status(ec, a2a.TaskStateFailed, "start claude: "+err.Error()), nil)
+			return
+		}
+
+		var failure, final, sessionID string
+		var done bool
+		scanner := bufio.NewScanner(stdout)
+		scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
+		for scanner.Scan() {
+			var l streamLine
+			if json.Unmarshal(scanner.Bytes(), &l) != nil {
+				continue
+			}
+			switch {
+			case l.Type == "rate_limit_event" && l.RateLimitInfo.Status == "rejected":
+				failure = cmp.Or(failure, "claude usage limit reached (rate_limit_event rejected, "+l.RateLimitInfo.RateLimitType+")")
+			case l.Type == "assistant" && l.Error != "":
+				failure = cmp.Or(failure, "claude API error: "+l.Error)
+			case l.Type == "assistant":
+				for _, c := range l.Message.Content {
+					if c.Type == "text" && c.Text != "" && !yield(e.status(ec, a2a.TaskStateWorking, c.Text), nil) {
+						return
+					}
+				}
+			case l.Type == "result":
+				done, final, sessionID = true, l.Result, l.SessionID
+				if l.IsError {
+					failure = cmp.Or(failure, "claude result is_error: "+l.Result)
+				}
+			}
+		}
+		waitErr := cmd.Wait()
+		if runCtx.Err() != nil {
+			return // canceled by Cancel or the caller
+		}
+		if sessionID != "" {
+			if err := e.Sessions.Put(ec.ContextID, sessionID); err != nil {
+				failure = cmp.Or(failure, "record session: "+err.Error())
+			}
+		}
+		if !done {
+			failure = cmp.Or(failure, fmt.Sprintf("claude exited without a result: %v %s", waitErr, tail(stderr.String())))
+		}
+		if failure != "" {
+			yield(e.status(ec, a2a.TaskStateFailed, failure), nil)
+			return
+		}
+		if !yield(a2a.NewArtifactEvent(ec, a2a.NewTextPart(final)), nil) {
+			return
+		}
+		yield(e.status(ec, a2a.TaskStateCompleted, final), nil)
+	}
+}
+
+// Cancel kills the task's claude process group and marks the task canceled.
+func (e *Executor) Cancel(_ context.Context, ec *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+	return func(yield func(a2a.Event, error) bool) {
+		e.mu.Lock()
+		if cancel := e.running[ec.TaskID]; cancel != nil {
+			cancel()
+		}
+		e.mu.Unlock()
+		yield(a2a.NewStatusUpdateEvent(ec, a2a.TaskStateCanceled, nil), nil)
+	}
+}
+
+func (e *Executor) track(id a2a.TaskID, cancel context.CancelFunc) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.running == nil {
+		e.running = map[a2a.TaskID]context.CancelFunc{}
+	}
+	if cancel == nil {
+		delete(e.running, id)
+		return
+	}
+	e.running[id] = cancel
+}
+
+func (e *Executor) status(ec *a2asrv.ExecutorContext, state a2a.TaskState, text string) *a2a.TaskStatusUpdateEvent {
+	return a2a.NewStatusUpdateEvent(ec, state, a2a.NewMessageForTask(a2a.MessageRoleAgent, ec, a2a.NewTextPart(text)))
+}
+
+func promptText(m *a2a.Message) string {
+	var b strings.Builder
+	for _, p := range m.Parts {
+		b.WriteString(p.Text())
+	}
+	return b.String()
+}
+
+func tail(s string) string {
+	if len(s) > 2000 {
+		return s[len(s)-2000:]
+	}
+	return s
+}

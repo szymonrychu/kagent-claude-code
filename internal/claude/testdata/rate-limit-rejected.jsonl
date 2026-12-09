@@ -1,0 +1,2 @@
+{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"seven_day"},"session_id":"sess-1"}
+{"type":"result","subtype":"success","is_error":false,"result":"","session_id":"sess-1"}

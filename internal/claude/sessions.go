@@ -1,0 +1,60 @@
+package claude
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+)
+
+// Sessions maps A2A context IDs to Claude session IDs in a JSON file.
+type Sessions struct {
+	mu   sync.Mutex
+	path string
+	ids  map[string]string
+}
+
+// OpenSessions loads the map at path; a missing file is an empty map.
+func OpenSessions(path string) (*Sessions, error) {
+	s := &Sessions{path: path, ids: map[string]string{}}
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return s, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s, json.Unmarshal(raw, &s.ids)
+}
+
+// Get returns the session ID recorded for contextID, or "".
+func (s *Sessions) Get(contextID string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ids[contextID]
+}
+
+// Put records sessionID for contextID and writes the file atomically (temp file + rename).
+func (s *Sessions) Put(contextID, sessionID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ids[contextID] = sessionID
+	raw, err := json.Marshal(s.ids)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(s.path), ".sessions-*.json")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), s.path)
+}
