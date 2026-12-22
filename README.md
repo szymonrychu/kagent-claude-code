@@ -99,3 +99,21 @@ image, smoke tests it (`scripts/smoke.sh`) and, on main, pushes `harbor.szymonri
 To release, add a `## vX.Y.Z - date` section at the top of `CHANGELOG.md` in a PR and merge it:
 `release.yml` then tags the commit and retags the built image as `X.Y.Z` and `latest`. Never push
 a tag by hand; deploy only the `X.Y.Z@sha256` form.
+
+## PTY core packages (S-90, in progress)
+
+`internal/` also holds the building blocks of a harness that drives interactive Claude Code in a
+PTY (never `claude -p`), ported from claude-code-wrapper. They are not wired into the binary yet.
+
+| Package | Role |
+|---------|------|
+| `internal/pty` | `Process` (creack/pty, own session and controlling tty, 50x200, bracketed-paste `SendPrompt`, spaced ESC, TERM/KILL close), `Ring` (64 KiB screen tail read as whitespace-free text), `Scanner` (fatal patterns across chunks) |
+| `internal/session` | `Session` state machine (boot dialogs, ready, turns, regular and interrupt lanes, interrupt, fatal scan, crash relaunch with `--resume`) emitting `Event`s to a `Listener` |
+| `internal/hooks` | loopback HTTP server for Claude's `http` hooks, bearer auth, pluggable fail-closed PreToolUse `Decider` |
+| `internal/settings` | renders the `--settings` JSON and seeds `<CLAUDE_CONFIG_DIR>/.claude.json` |
+| `internal/transcript` | JSONL transcript parser and tailer (assistant text, tool calls, usage, `kagent turn/message` markers, interrupt lines) |
+| `internal/redact` | secret masking for final text, screen tails, transcript text and tool payloads |
+| `internal/testing/fakeclaude` | scripted fake claude TUI used by the tests (built by `internal/testing/fakebin`) |
+
+Tests run against the fake claude and need a Linux PTY; `mise run test` takes about a minute and
+`mise run test:race` runs them with the race detector (needs cgo and gcc).

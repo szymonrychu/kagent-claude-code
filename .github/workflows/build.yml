@@ -1,6 +1,6 @@
 name: build
 
-# PR: lint and test, build the image and smoke test it. main: the same (only after lint and test pass), then push it to Harbor tagged with the
+# PR: lint, test and race, build the image and smoke test it. main: the same (only after lint, test and race pass), then push it to Harbor tagged with the
 # short sha; release.yml later retags that exact image as X.Y.Z (nothing is rebuilt).
 on:
   push:
@@ -36,8 +36,16 @@ jobs:
       - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
       - run: mise run test
 
+  race:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+      - run: mise run test:race
+
   image:
-    needs: [lint, test]
+    needs: [lint, test, race]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:

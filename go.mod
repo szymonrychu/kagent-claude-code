@@ -4,7 +4,9 @@ go 1.27.4
 
 require (
 	github.com/a2aproject/a2a-go/v2 v2.7.0
+	github.com/creack/pty v1.1.24
 	github.com/kagent-dev/kagent/go v0.0.0-20261111150159-558e3d761d8e
+	golang.org/x/sys v0.49.0
 	google.golang.org/grpc v1.85.0
 )
 
@@ -124,7 +126,6 @@ require (
 	golang.org/x/net v0.62.0 // indirect
 	golang.org/x/oauth2 v0.37.0 // indirect
 	golang.org/x/sync v0.24.0 // indirect
-	golang.org/x/sys v0.49.0 // indirect
 	golang.org/x/text v0.43.0 // indirect
 	golang.org/x/time v0.16.0 // indirect
 	google.golang.org/adk/v2 v2.6.0 // indirect
