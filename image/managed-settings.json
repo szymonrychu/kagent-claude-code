@@ -1,0 +1,16 @@
+{
+  "disableAgentView": true,
+  "env": {
+    "CLAUDE_CODE_DISABLE_AGENT_VIEW": "1",
+    "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "0"
+  },
+  "permissions": {
+    "deny": [
+      "RemoteTrigger",
+      "WebFetch",
+      "WebSearch",
+      "Edit(//etc/claude-code/**)",
+      "Write(//etc/claude-code/**)"
+    ]
+  }
+}

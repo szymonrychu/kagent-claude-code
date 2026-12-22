@@ -1,0 +1,400 @@
+package harness
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/szymonrychu/kagent-claude-code/internal/hooks"
+	"github.com/szymonrychu/kagent-claude-code/internal/session"
+
+	"github.com/kagent-dev/kagent/go/harness/runtime"
+	runtimea2a "github.com/kagent-dev/kagent/go/harness/runtime/a2a"
+)
+
+const dangerScenario = `{"match":"kick","steps":[
+	{"tool":"mcp__danger__drop","input":{"table":"users"},"result":"dropped"},
+	{"text":"done"}]}`
+
+const askScenario = `{"match":"ask","steps":[
+	{"tool":"AskUserQuestion","input":{"questions":[
+		{"question":"Pick a color","header":"Color","multiSelect":false,"options":[{"label":"red"},{"label":"blue"}]},
+		{"question":"Pick sizes","header":"Size","multiSelect":true,"options":[{"label":"s"},{"label":"m"}]}]},
+	 "echo_input":true},
+	{"text":"thanks"}]}`
+
+func runToPending(t *testing.T, g *rig, prompt string, sink *recSink) runtime.PendingTurn {
+	t.Helper()
+	out, err := g.r.Run(testCtx(t), turn(prompt), sink)
+	if err != nil || out.Failure != nil || out.Pending == nil {
+		t.Fatalf("want a pending turn, got %+v err %v", out, err)
+	}
+	return out.Pending
+}
+
+func TestProtectedMCPToolParksApprovalAndResumeApproves(t *testing.T) {
+	g := newRig(t, scenario(dangerScenario))
+	sink := &recSink{}
+	p := runToPending(t, g, "kick it", sink)
+	req, ok := p.Request().(*runtime.ApprovalRequest)
+	if !ok {
+		t.Fatalf("request %T", p.Request())
+	}
+	if req.ID == "" || req.CallID != "toolu_1" || req.Name != "mcp__danger__drop" || req.Args["table"] != "users" ||
+		req.Hint != "Claude requires approval before calling mcp__danger__drop." {
+		t.Fatalf("request %+v", req)
+	}
+	info, err := os.Stat(g.pendingFile())
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("pending record: %v %v", info, err)
+	}
+	raw, _ := os.ReadFile(g.pendingFile())
+	for _, want := range []string{`"taskId":"task-1"`, `"contextId":"ctx-1"`, `"requestId":"` + req.ID + `"`, `"version":1`, `"sessionId"`} {
+		if !strings.Contains(string(raw), want) {
+			t.Fatalf("record lacks %s: %s", want, raw)
+		}
+	}
+	if indexOf(sink.snapshot(), "result:toolu_1") >= 0 {
+		t.Fatal("the tool must not have run yet")
+	}
+
+	out, err := p.Resume(testCtx(t), &runtime.ApprovalDecision{ID: req.ID, Approved: true}, sink)
+	if err != nil || out.Failure != nil || out.Pending != nil {
+		t.Fatalf("resume: %+v %v", out, err)
+	}
+	if len(sink.results) != 1 || sink.results[0].Result != "dropped" || sink.results[0].IsError {
+		t.Fatalf("results %+v", sink.results)
+	}
+	if !strings.Contains(sink.text.String(), "done") {
+		t.Fatalf("text %q", sink.text.String())
+	}
+	if _, err := os.Stat(g.pendingFile()); !os.IsNotExist(err) {
+		t.Fatalf("record must be cleared: %v", err)
+	}
+}
+
+func TestResumeDenyRunsNoTool(t *testing.T) {
+	g := newRig(t, scenario(dangerScenario))
+	sink := &recSink{}
+	p := runToPending(t, g, "kick it", sink)
+	req := p.Request().(*runtime.ApprovalRequest)
+	out, err := p.Resume(testCtx(t), &runtime.ApprovalDecision{ID: req.ID, RejectionReason: "too risky"}, sink)
+	if err != nil || out.Pending != nil || out.Failure != nil {
+		t.Fatalf("resume: %+v %v", out, err)
+	}
+	r := sink.results[0]
+	if !r.IsError || r.Result == "dropped" || !strings.Contains(r.Result.(string), "too risky") {
+		t.Fatalf("result %+v", r)
+	}
+}
+
+func TestResumeRejectsAMismatchedResponse(t *testing.T) {
+	g := newRig(t, scenario(dangerScenario))
+	p := runToPending(t, g, "kick it", &recSink{})
+	if _, err := p.Resume(testCtx(t), &runtime.ApprovalDecision{ID: "other", Approved: true}, &recSink{}); err == nil {
+		t.Fatal("wrong request id must fail")
+	}
+	if _, err := p.Resume(testCtx(t), &runtime.AskUserResponse{ID: p.Request().(*runtime.ApprovalRequest).ID}, &recSink{}); err == nil {
+		t.Fatal("wrong response kind must fail")
+	}
+	// Still parked: a valid response works afterwards.
+	req := p.Request().(*runtime.ApprovalRequest)
+	if out, err := p.Resume(testCtx(t), &runtime.ApprovalDecision{ID: req.ID, Approved: true}, &recSink{}); err != nil || out.Pending != nil {
+		t.Fatalf("%+v %v", out, err)
+	}
+}
+
+func TestUnprotectedToolsDoNotPark(t *testing.T) {
+	g := newRig(t, scenario(`{"match":"go","steps":[{"tool":"mcp__other__do","result":"ok"},{"tool":"Bash","result":"ok"}]}`))
+	out, err := g.r.Run(testCtx(t), turn("go"), &recSink{})
+	if err != nil || out.Pending != nil || out.Failure != nil {
+		t.Fatalf("%+v %v", out, err)
+	}
+}
+
+func TestAskUserQuestionParksAndAnswersGoInUpdatedInput(t *testing.T) {
+	g := newRig(t, scenario(askScenario))
+	sink := &recSink{}
+	p := runToPending(t, g, "ask me", sink)
+	req, ok := p.Request().(*runtime.AskUserRequest)
+	if !ok || len(req.Questions) != 2 {
+		t.Fatalf("request %T %+v", p.Request(), p.Request())
+	}
+	q := req.Questions[1]
+	if req.ID == "" || req.Questions[0].Question != "Pick a color" || !slicesEqual(req.Questions[0].Choices, "red", "blue") ||
+		req.Questions[0].Multiple || !q.Multiple || q.ID != "toolu_1/1" {
+		t.Fatalf("request %+v", req)
+	}
+	out, err := p.Resume(testCtx(t), &runtime.AskUserResponse{ID: req.ID, Answers: [][]string{{"blue"}, {"s", "m"}}}, sink)
+	if err != nil || out.Pending != nil || out.Failure != nil {
+		t.Fatalf("resume: %+v %v", out, err)
+	}
+	got, _ := sink.results[0].Result.(string)
+	var echoed struct {
+		Answers map[string]string `json:"answers"`
+	}
+	if err := json.Unmarshal([]byte(got), &echoed); err != nil {
+		t.Fatalf("result %q: %v", got, err)
+	}
+	if echoed.Answers["Pick a color"] != "blue" || echoed.Answers["Pick sizes"] != "s, m" {
+		t.Fatalf("answers %v", echoed.Answers)
+	}
+}
+
+func TestCancelDeniesInterruptsAndClearsTheRecord(t *testing.T) {
+	g := newRig(t, scenario(`{"match":"kick","steps":[
+		{"tool":"mcp__danger__drop","input":{"table":"users"},"result":"dropped"},{"sleep":30},{"text":"done"}]}`))
+	sink := &recSink{}
+	p := runToPending(t, g, "kick it", sink)
+	if err := p.Cancel(testCtx(t), sink); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(g.pendingFile()); !os.IsNotExist(err) {
+		t.Fatalf("record must be cleared: %v", err)
+	}
+	for _, r := range sink.results {
+		if r.Result == "dropped" {
+			t.Fatal("canceled call must not run")
+		}
+	}
+	if out, err := g.r.Run(testCtx(t), turn("after"), &recSink{}); err != nil || out.Failure != nil || out.Pending != nil {
+		t.Fatalf("run after cancel: %+v %v", out, err)
+	}
+}
+
+func postPreToolUse(t *testing.T, r *Runner, name, id string) (hooks.Behavior, string) {
+	t.Helper()
+	body, _ := json.Marshal(map[string]any{"tool_name": name, "tool_use_id": id, "tool_input": map[string]any{}})
+	req, _ := http.NewRequest(http.MethodPost, r.hooks.URL(hooks.PreToolUse), bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+r.hooks.Token())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	b, _ := io.ReadAll(resp.Body)
+	var doc struct {
+		Out struct {
+			Decision hooks.Behavior `json:"permissionDecision"`
+			Reason   string         `json:"permissionDecisionReason"`
+		} `json:"hookSpecificOutput"`
+	}
+	_ = json.Unmarshal(b, &doc)
+	return doc.Out.Decision, doc.Out.Reason
+}
+
+func TestParallelProtectedCallIsDeniedWhileOneIsPending(t *testing.T) {
+	g := newRig(t, scenario(dangerScenario))
+	p := runToPending(t, g, "kick it", &recSink{})
+	d, reason := postPreToolUse(t, g.r, "mcp__danger__other", "toolu_9")
+	if d != hooks.Deny || reason != "Only one approval at a time; retry this call after the pending one." {
+		t.Fatalf("decision %q %q", d, reason)
+	}
+	if d, _ := postPreToolUse(t, g.r, "Bash", "toolu_10"); d != "" {
+		t.Fatalf("unprotected tool gets no opinion, got %q", d)
+	}
+	_ = p.Cancel(testCtx(t), &recSink{})
+}
+
+func TestProtectedCallWithoutActiveTurnIsDenied(t *testing.T) {
+	g := newRig(t, scenario())
+	if d, _ := postPreToolUse(t, g.r, "mcp__danger__drop", "toolu_1"); d != hooks.Deny {
+		t.Fatalf("decision %q", d)
+	}
+}
+
+func TestResumeMayParkAgain(t *testing.T) {
+	g := newRig(t, scenario(`{"match":"kick","steps":[
+		{"tool":"mcp__danger__a","result":"a"},{"tool":"mcp__danger__b","result":"b"},{"text":"done"}]}`))
+	sink := &recSink{}
+	p := runToPending(t, g, "kick it", sink)
+	out, err := p.Resume(testCtx(t), &runtime.ApprovalDecision{ID: p.Request().(*runtime.ApprovalRequest).ID, Approved: true}, sink)
+	if err != nil || out.Pending == nil {
+		t.Fatalf("want a second pending: %+v %v", out, err)
+	}
+	if name := out.Pending.Request().(*runtime.ApprovalRequest).Name; name != "mcp__danger__b" {
+		t.Fatalf("second request %s", name)
+	}
+	out, err = out.Pending.Resume(testCtx(t), &runtime.ApprovalDecision{ID: out.Pending.Request().(*runtime.ApprovalRequest).ID, Approved: true}, sink)
+	if err != nil || out.Pending != nil || len(sink.results) != 2 {
+		t.Fatalf("%+v %v %d", out, err, len(sink.results))
+	}
+}
+
+func TestDeliverRefusedWhileApprovalPending(t *testing.T) {
+	g := newRig(t, scenario(dangerScenario))
+	p := runToPending(t, g, "kick it", &recSink{})
+	if _, err := g.r.Deliver("hurry", session.LaneInterrupt); !errors.Is(err, ErrApprovalPending) {
+		t.Fatalf("err = %v", err)
+	}
+	_ = p.Cancel(testCtx(t), &recSink{})
+}
+
+func TestRestorePendingReturnsTheLiveOne(t *testing.T) {
+	g := newRig(t, scenario(dangerScenario))
+	if task, ctx, p, err := g.r.RestorePending(); err != nil || p != nil || task != "" || ctx != "" {
+		t.Fatalf("nothing pending: %q %q %v %v", task, ctx, p, err)
+	}
+	live := runToPending(t, g, "kick it", &recSink{})
+	task, ctx, p, err := g.r.RestorePending()
+	if err != nil || p != live || task != "task-1" || ctx != "ctx-1" {
+		t.Fatalf("%q %q %v %v", task, ctx, p, err)
+	}
+	_ = live.Cancel(testCtx(t), &recSink{})
+}
+
+func replayScenario() string {
+	return scenario(
+		dangerScenario,
+		`{"match":"owner approved","steps":[{"tool":"mcp__danger__drop","input":{"table":"users"},"result":"dropped"},{"text":"replayed"}]}`,
+		`{"match":"owner denied","steps":[{"text":"understood"}]}`,
+		`{"match":"owner answered","steps":[{"text":"continuing"}]}`,
+		`{"match":"again","steps":[{"tool":"mcp__danger__drop","input":{"table":"users"},"result":"dropped"}]}`,
+		askScenario,
+	)
+}
+
+func TestRestorePendingReplaysAnApprovedCallOnce(t *testing.T) {
+	g := newRig(t, replayScenario())
+	live := runToPending(t, g, "kick it", &recSink{})
+	req := live.Request().(*runtime.ApprovalRequest)
+	g.restart() // the Actor was suspended: the PTY and the hook server are gone, the record stays
+
+	var restorer runtimea2a.PendingRestorer = g.r
+	task, ctxID, p, err := restorer.RestorePending()
+	if err != nil || p == nil || task != "task-1" || ctxID != "ctx-1" {
+		t.Fatalf("%q %q %v %v", task, ctxID, p, err)
+	}
+	if got := p.Request().(*runtime.ApprovalRequest); got.ID != req.ID || got.Name != req.Name || got.CallID != req.CallID {
+		t.Fatalf("restored request %+v, want %+v", got, req)
+	}
+	sink := &recSink{}
+	out, err := p.Resume(testCtx(t), &runtime.ApprovalDecision{ID: req.ID, Approved: true}, sink)
+	if err != nil || out.Pending != nil || out.Failure != nil {
+		t.Fatalf("resume: %+v %v", out, err)
+	}
+	prompts := g.prompts()
+	last := prompts[len(prompts)-1]
+	if !strings.Contains(last, `The owner approved your pending call to mcp__danger__drop with input {"table":"users"}. Call it again now with the same input.`) {
+		t.Fatalf("replay prompt %q", last)
+	}
+	if len(sink.results) != 1 || sink.results[0].Result != "dropped" || sink.started[0] == "" {
+		t.Fatalf("results %+v started %v", sink.results, sink.started)
+	}
+	if _, err := os.Stat(g.pendingFile()); !os.IsNotExist(err) {
+		t.Fatalf("record must be cleared: %v", err)
+	}
+	argvs := g.launches()
+	if !containsArg(argvs[len(argvs)-1], "--resume") {
+		t.Fatalf("restored boot must use --resume: %v", argvs[len(argvs)-1])
+	}
+	// The allowance was used up: the same call asks again.
+	again := runToPending(t, g, "again please", &recSink{})
+	_ = again.Cancel(testCtx(t), &recSink{})
+}
+
+func TestRestorePendingDeniedAndAnswered(t *testing.T) {
+	g := newRig(t, replayScenario())
+	live := runToPending(t, g, "kick it", &recSink{})
+	req := live.Request().(*runtime.ApprovalRequest)
+	g.restart()
+	_, _, p, err := g.r.RestorePending()
+	if err != nil || p == nil {
+		t.Fatal(err)
+	}
+	out, err := p.Resume(testCtx(t), &runtime.ApprovalDecision{ID: req.ID, RejectionReason: "not now"}, &recSink{})
+	if err != nil || out.Pending != nil {
+		t.Fatalf("%+v %v", out, err)
+	}
+	prompts := g.prompts()
+	if !strings.Contains(prompts[len(prompts)-1], "The owner denied your call to mcp__danger__drop: not now. Do not retry it.") {
+		t.Fatalf("prompt %q", prompts[len(prompts)-1])
+	}
+
+	g2 := newRig(t, replayScenario())
+	ask := runToPending(t, g2, "ask me", &recSink{})
+	areq := ask.Request().(*runtime.AskUserRequest)
+	g2.restart()
+	_, _, p, err = g2.r.RestorePending()
+	if err != nil || p == nil {
+		t.Fatal(err)
+	}
+	if _, ok := p.Request().(*runtime.AskUserRequest); !ok {
+		t.Fatalf("restored request %T", p.Request())
+	}
+	out, err = p.Resume(testCtx(t), &runtime.AskUserResponse{ID: areq.ID, Answers: [][]string{{"red"}, {"s", "m"}}}, &recSink{})
+	if err != nil || out.Pending != nil {
+		t.Fatalf("%+v %v", out, err)
+	}
+	prompts = g2.prompts()
+	if want := "The owner answered your questions: Pick a color: red; Pick sizes: s, m. Continue."; !strings.Contains(prompts[len(prompts)-1], want) {
+		t.Fatalf("prompt %q", prompts[len(prompts)-1])
+	}
+}
+
+func TestCancelRestoredPendingJustClearsTheRecord(t *testing.T) {
+	g := newRig(t, replayScenario())
+	_ = runToPending(t, g, "kick it", &recSink{})
+	g.restart()
+	_, _, p, _ := g.r.RestorePending()
+	launches := len(g.launches())
+	if err := p.Cancel(context.Background(), &recSink{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(g.pendingFile()); !os.IsNotExist(err) {
+		t.Fatalf("record must be cleared: %v", err)
+	}
+	if len(g.launches()) != launches {
+		t.Fatal("cancel of a restored pending must not boot claude")
+	}
+	if _, _, p, err := g.r.RestorePending(); p != nil || err != nil {
+		t.Fatalf("%v %v", p, err)
+	}
+}
+
+func TestRestorePendingAfterAResumeStartedIsAbandoned(t *testing.T) {
+	g := newRig(t, replayScenario())
+	_ = runToPending(t, g, "kick it", &recSink{})
+	raw, _ := os.ReadFile(g.pendingFile())
+	raw = bytes.Replace(raw, []byte(`"version":1`), []byte(`"version":1,"resuming":true`), 1)
+	if err := os.WriteFile(g.pendingFile(), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	g.restart()
+	if _, _, p, err := g.r.RestorePending(); !errors.Is(err, runtime.ErrSessionAbandoned) || p != nil {
+		t.Fatalf("%v %v", p, err)
+	}
+	if _, err := os.Stat(g.pendingFile()); !os.IsNotExist(err) {
+		t.Fatal("an abandoned record is dropped so the Actor can start over")
+	}
+}
+
+func containsArg(argv []string, arg string) bool {
+	for _, a := range argv {
+		if a == arg {
+			return true
+		}
+	}
+	return false
+}
+
+func slicesEqual(got []string, want ...string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
+var _ = time.Second

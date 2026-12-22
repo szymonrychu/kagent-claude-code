@@ -20,7 +20,13 @@
 // Steps (first turn whose regex matches the prompt runs; default: reply "echo: <prompt>"):
 //
 //	{"text": s}  {"thinking": s}  {"sleep": seconds}  {"print": raw screen text}  {"exit": code}
-//	{"tool": name, "input": {...}, "result": s, "sleep": seconds, "fail": bool, "permission": bool}
+//	{"tool": name, "input": {...}, "result": s, "sleep": seconds, "fail": bool, "permission": bool,
+//	 "echo_input": bool}
+//
+// A tool step blocks on the PreToolUse http hook; the hook's allow may carry updatedInput, which
+// replaces the input, and echo_input makes the tool result the JSON of the input it ran with. A
+// deny gives the result "Hook denied this tool: <reason>". The log gets a "pretool" line with the
+// decision. "--version" prints FAKE_CLAUDE_VERSION (default "9.9.9 (Claude Code)") and exits.
 //
 // A tool step with "permission" draws the permission prompt after PreToolUse allows and waits for
 // CR or 1 (run the tool) or ESC (interrupt). Text typed while busy is queued and written to the
@@ -64,6 +70,9 @@ type step struct {
 	Result     string         `json:"result"`
 	Fail       bool           `json:"fail"`
 	Permission bool           `json:"permission"`
+	// EchoInput makes the tool result the JSON of the input the tool ran with (after a hook's
+	// updatedInput), so tests see what the hook changed.
+	EchoInput bool `json:"echo_input"`
 }
 
 type turnSpec struct {
@@ -127,6 +136,16 @@ func main() {
 func (f *fake) run(args []string) error {
 	var settingsPath string
 	f.sessionID = "fake-session"
+	for _, a := range args {
+		if a == "--version" {
+			version := os.Getenv("FAKE_CLAUDE_VERSION")
+			if version == "" {
+				version = "9.9.9 (Claude Code)"
+			}
+			fmt.Println(version)
+			return nil
+		}
+	}
 	for i := 0; i < len(args); i++ {
 		next := func() string {
 			if i+1 < len(args) {
@@ -604,7 +623,11 @@ func (f *fake) tool(s step, n int, esc *escState) bool {
 	if out, ok := pre["hookSpecificOutput"].(map[string]any); ok {
 		decision, _ = out["permissionDecision"].(string)
 		reason, _ = out["permissionDecisionReason"].(string)
+		if updated, ok := out["updatedInput"].(map[string]any); ok && decision == "allow" {
+			input = updated
+		}
 	}
+	f.log(map[string]any{"event": "pretool", "tool": s.Tool, "decision": decision, "input": input})
 	result, failed := s.Result, s.Fail
 	if decision == "deny" {
 		result, failed = "Hook denied this tool: "+reason, true
@@ -619,6 +642,10 @@ func (f *fake) tool(s step, n int, esc *escState) bool {
 			f.interruptLine("")
 			return true
 		}
+	}
+	if s.EchoInput && decision != "deny" {
+		b, _ := json.Marshal(input)
+		result = string(b)
 	}
 	f.userLine([]any{map[string]any{"type": "tool_result", "tool_use_id": id, "content": result, "is_error": failed}})
 	event, key := "PostToolUse", "tool_response"

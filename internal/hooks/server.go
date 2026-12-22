@@ -70,6 +70,8 @@ type Handler func(ctx context.Context, p Payload) error
 type Decision struct {
 	Behavior Behavior
 	Reason   string
+	// UpdatedInput replaces the tool input of an allowed call (nil keeps it).
+	UpdatedInput map[string]any
 }
 
 // Decider decides a PreToolUse call and may block until it can; ctx ends when Claude gives up on
@@ -242,9 +244,14 @@ func decisionJSON(d Decision) []byte {
 		HookEventName            string   `json:"hookEventName"`
 		PermissionDecision       Behavior `json:"permissionDecision"`
 		PermissionDecisionReason string   `json:"permissionDecisionReason,omitempty"`
+		UpdatedInput             any      `json:"updatedInput,omitempty"`
+	}
+	out := output{HookEventName: PreToolUse, PermissionDecision: d.Behavior, PermissionDecisionReason: d.Reason}
+	if d.UpdatedInput != nil {
+		out.UpdatedInput = d.UpdatedInput
 	}
 	b, _ := json.Marshal(struct {
 		Out output `json:"hookSpecificOutput"`
-	}{output{PreToolUse, d.Behavior, d.Reason}})
+	}{out})
 	return b
 }

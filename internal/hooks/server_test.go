@@ -230,3 +230,24 @@ func TestCloseCancelsBlockedDecisions(t *testing.T) {
 		t.Fatal("Close did not return")
 	}
 }
+
+func TestAllowCarriesUpdatedInput(t *testing.T) {
+	s := newServer(t)
+	s.SetDecider(func(context.Context, Payload) (Decision, error) {
+		return Decision{Behavior: Allow, UpdatedInput: map[string]any{"answers": map[string]any{"q": "a, b"}}}, nil
+	})
+	_, b := post(t, s.URL(PreToolUse), "tok-123", `{"tool_name":"AskUserQuestion"}`)
+	var doc struct {
+		Out struct {
+			Decision string         `json:"permissionDecision"`
+			Updated  map[string]any `json:"updatedInput"`
+		} `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal([]byte(b), &doc); err != nil {
+		t.Fatal(err)
+	}
+	answers, _ := doc.Out.Updated["answers"].(map[string]any)
+	if doc.Out.Decision != "allow" || answers["q"] != "a, b" {
+		t.Fatalf("body %s", b)
+	}
+}

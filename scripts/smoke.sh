@@ -1,26 +1,44 @@
 #!/bin/bash
-# Smoke test of the built image; no kagent controller is needed, so /readyz and the A2A port
-# cannot be exercised here. Checks what is testable: runtime user, pinned claude CLI, the
-# credential guard (exit non-zero with ANTHROPIC_API_KEY set), and that startup seeds a
-# writable /data volume before failing at the missing kagent bootstrap.
+# Smoke test of the built image; no kagent controller is needed, so the A2A port and /readyz
+# cannot be exercised here. Checks what is testable: runtime user, the latest native claude, the
+# tools of the image, the managed settings, the OAuth entrypoint guard and that the binary stops
+# with a clear error (not a crash) when the kagent bootstrap is missing.
 set -eu
 img=${1:?usage: smoke.sh IMAGE}
-vol=smoke-data-$$
-trap 'docker volume rm -f "$vol" >/dev/null' EXIT
+fail() { echo "smoke: $*" >&2; exit 1; }
 
-[ "$(docker run --rm --entrypoint id "$img" -u)" = 1000 ] || { echo "not uid 1000" >&2; exit 1; }
+[ "$(docker run --rm --entrypoint id "$img" -u)" = 65532 ] || fail "not uid 65532"
+
 docker run --rm --entrypoint claude "$img" --version | grep -E '^[0-9]+\.[0-9]+\.[0-9]+' \
-  || { echo "claude --version failed" >&2; exit 1; }
+  || fail "claude --version failed"
 
-if out=$(docker run --rm -e ANTHROPIC_API_KEY=sk-test "$img" 2>&1); then
-  echo "guard did not stop the container" >&2; exit 1
-fi
-echo "$out" | grep -q 'ANTHROPIC_API_KEY is set' || { echo "unexpected guard output: $out" >&2; exit 1; }
+for tool in tini mise gh glab curl; do
+  docker run --rm --entrypoint sh "$img" -c "command -v $tool" >/dev/null || fail "$tool is missing"
+done
+docker run --rm --entrypoint tini "$img" --version >/dev/null || fail "tini does not run"
+docker run --rm --entrypoint gh "$img" --version >/dev/null || fail "gh does not run"
+docker run --rm --entrypoint glab "$img" --version >/dev/null || fail "glab does not run"
+docker run --rm --entrypoint mise "$img" --version >/dev/null || fail "mise does not run"
 
-# No key: the guard passes, the entrypoint seeds the config on the volume, then bootstrap fails.
-if docker run --rm -v "$vol:/data" "$img" >/dev/null 2>&1; then
-  echo "expected a bootstrap failure without a kagent controller" >&2; exit 1
+entrypoint=$(docker inspect --format '{{json .Config.Entrypoint}}' "$img")
+[ "$entrypoint" = '["/sbin/tini","--","/usr/local/bin/kagent-claude-oauth"]' ] || fail "unexpected entrypoint $entrypoint"
+
+managed=$(docker run --rm --entrypoint sh "$img" -c 'stat -c "%u %a" /etc/claude-code/managed-settings.json && cat /etc/claude-code/managed-settings.json')
+echo "$managed" | head -1 | grep -qx '0 644' || fail "managed-settings.json is not root-owned 0644"
+echo "$managed" | grep -q RemoteTrigger || fail "managed-settings.json lacks the deny rules"
+
+# The binary itself: -h prints the flags and exits 0.
+docker run --rm --entrypoint kagent-claude "$img" -h 2>&1 | grep -q -- '-check' || fail "kagent-claude -h does not list -check"
+
+# The entrypoint refuses to start without the OAuth token.
+if out=$(docker run --rm "$img" 2>&1); then fail "the entrypoint started without CLAUDE_CODE_OAUTH_TOKEN"; fi
+echo "$out" | grep -q 'CLAUDE_CODE_OAUTH_TOKEN is not set' || fail "unexpected entrypoint output: $out"
+
+# With a token but no kagent bootstrap the binary exits non-zero with an error, not a panic, and
+# the ANTHROPIC_API_KEY kagent always sets is dropped before it gets there.
+if out=$(docker run --rm -e CLAUDE_CODE_OAUTH_TOKEN=placeholder -e ANTHROPIC_API_KEY=sk-test "$img" 2>&1); then
+  fail "expected a bootstrap failure without a kagent controller"
 fi
-docker run --rm -v "$vol:/data" --entrypoint cat "$img" /data/claude/.claude.json | grep -q hasCompletedOnboarding \
-  || { echo ".claude.json not seeded on /data" >&2; exit 1; }
+echo "$out" | grep -qE 'panic:|goroutine [0-9]+' && fail "the binary crashed: $out"
+echo "$out" | grep -q 'claude harness stopped' || fail "no clear error from the binary: $out"
 echo "smoke ok"
