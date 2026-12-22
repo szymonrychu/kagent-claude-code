@@ -40,6 +40,7 @@ const (
 	defaultHookTimeout    = 24 * time.Hour
 	defaultApprovalMargin = 5 * time.Minute
 	minEventBytes         = 64 << 10
+	defaultToolCallWait   = time.Second
 )
 
 // RunnerConfig describes the Runner; the adapter fills it from the kagent config.
@@ -71,6 +72,9 @@ type RunnerConfig struct {
 	// InterruptGrace is how long an interrupted claude gets before it is killed (kagent
 	// interrupt_grace_millis).
 	InterruptGrace time.Duration
+	// ToolCallWait bounds how long a gated call waits for its ToolCall event to be published
+	// before the turn parks (default 1s).
+	ToolCallWait time.Duration
 }
 
 // Runner drives one interactive Claude Code session for the Actor's turns. It implements
@@ -141,6 +145,9 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	}
 	if cfg.ApprovalMargin <= 0 {
 		cfg.ApprovalMargin = defaultApprovalMargin
+	}
+	if cfg.ToolCallWait <= 0 {
+		cfg.ToolCallWait = defaultToolCallWait
 	}
 	if cfg.MaxEventBytes <= 0 {
 		cfg.MaxEventBytes = hooks.MaxBodyBytes
@@ -277,7 +284,7 @@ func (r *Runner) Run(ctx context.Context, t runtime.Turn, sink runtime.EventSink
 	r.runMu.Lock()
 	defer r.runMu.Unlock()
 	if strings.TrimSpace(t.Prompt) == "" {
-		return runtime.Outcome{}, errors.New("Claude prompt is required")
+		return runtime.Outcome{}, errors.New("claude prompt is required")
 	}
 	if r.hasPending() {
 		return runtime.Outcome{}, ErrApprovalPending
@@ -293,7 +300,7 @@ func (r *Runner) drive(ctx context.Context, sink runtime.EventSink, sessionID, p
 	defer r.setActive(false)
 	sess, id, booted, err := r.ensureSession(ctx, sessionID)
 	if err != nil {
-		return runtime.Outcome{}, err
+		return runtime.Outcome{}, &startError{err: err}
 	}
 	if booted {
 		if err := sink.SessionStarted(runtime.SessionStarted{ContinuationID: id}); err != nil {
@@ -355,6 +362,9 @@ func (r *Runner) consume(ctx context.Context, sink runtime.EventSink, sess *sess
 		select {
 		case <-r.evWake:
 		case lp := <-r.pendCh:
+			if out, done, err := r.publishGatedCall(ctx, sink, sess, turnID, lp); done || err != nil {
+				return out, err
+			}
 			if out, parked := r.park(lp); parked {
 				return out, nil
 			}
@@ -364,7 +374,7 @@ func (r *Runner) consume(ctx context.Context, sink runtime.EventSink, sess *sess
 			dead = nil
 			deadTimer = time.After(deadGrace)
 		case <-deadTimer:
-			return runtime.Outcome{}, errors.New("Claude exited before the turn ended")
+			return runtime.Outcome{}, errors.New("claude exited before the turn ended")
 		}
 	}
 }
@@ -414,7 +424,7 @@ func (r *Runner) handle(sink runtime.EventSink, ev session.Event, turnID string)
 	case session.EventTurnInterrupted:
 		return runtime.Outcome{Failure: r.failure("the turn was interrupted")}, true, nil
 	case session.EventSessionDead:
-		return runtime.Outcome{}, false, fmt.Errorf("Claude session died: %s", ev.Reason)
+		return runtime.Outcome{}, false, fmt.Errorf("claude session died: %s", ev.Reason)
 	}
 	return runtime.Outcome{}, false, nil
 }
@@ -616,4 +626,49 @@ func (r *Runner) settleStale(sess *session.Session, sink runtime.EventSink, turn
 
 func logRestore(rec *pendingRecord) {
 	slog.Info("restoring pending input", "task", rec.TaskID, "tool", rec.Tool.Name)
+}
+
+// startError proves that no claude process ran for the attempt.
+type startError struct{ err error }
+
+func (e *startError) Error() string { return e.err.Error() }
+func (e *startError) Unwrap() error { return e.err }
+
+// publishGatedCall publishes the queued events of the turn, waiting up to ToolCallWait for the
+// ToolCall of lp, so the call's artifact precedes the input request. done reports that the turn
+// ended meanwhile.
+func (r *Runner) publishGatedCall(ctx context.Context, sink runtime.EventSink, sess *session.Session, turnID string, lp *livePending) (runtime.Outcome, bool, error) {
+	timer := time.NewTimer(r.cfg.ToolCallWait)
+	defer timer.Stop()
+	dead := sess.Done()
+	for {
+		for {
+			ev, ok := r.pop()
+			if !ok {
+				break
+			}
+			out, done, err := r.handle(sink, ev, turnID)
+			if err != nil {
+				return runtime.Outcome{}, false, errors.Join(err, r.abortTurn(sess, sink, turnID))
+			}
+			if done {
+				return out, true, nil
+			}
+		}
+		r.mu.Lock()
+		_, seen := r.toolNames[lp.toolID]
+		r.mu.Unlock()
+		if seen || lp.toolID == "" {
+			return runtime.Outcome{}, false, nil
+		}
+		select {
+		case <-r.evWake:
+		case <-timer.C:
+			return runtime.Outcome{}, false, nil
+		case <-dead:
+			return runtime.Outcome{}, false, nil
+		case <-ctx.Done():
+			return runtime.Outcome{}, false, r.cancelTurn(sess, sink, turnID, ctx.Err())
+		}
+	}
 }

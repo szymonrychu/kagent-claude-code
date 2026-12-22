@@ -40,8 +40,11 @@
   driver for the PTY Runner; go.mod pins kagent go to the v1.0.2 commit f718be28e078.
 - 2026-12-22 No `kagent_hitl` permission MCP server and no `--permission-prompt-tool`: approvals are
   the PreToolUse hook. A protected call (require_approval MCP server or AskUserQuestion) makes
-  `Run` return `Outcome.Pending` while the hook HTTP request and the PTY keep waiting (hook timeout
-  86400s, session TurnMax 26h). One approval at a time; extra protected calls are denied.
+  `Run` return `Outcome.Pending` while the hook HTTP request and the PTY keep waiting. The hold
+  lasts until HookTimeout - ApprovalMargin, then the hook is denied (Claude Code runs the tool on
+  a hook timeout) and the owner's later answer is replayed as a prompt (decision 337). A server
+  is protected by prefix match on `mcp__<server>__` (like kagent ApprovalBroker.protects). One
+  approval at a time; extra protected calls are denied.
 - 2026-12-22 Restore after Actor suspension: `/data/adapter/pty-pending.json` (0600) keeps the
   request. The PTY and hook are gone, so Resume boots `--resume <sessionId>` and types a replay
   prompt; an approval also allows exactly one equal call without asking again. Once an allow is

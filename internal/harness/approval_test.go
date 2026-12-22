@@ -30,7 +30,7 @@ const askScenario = `{"match":"ask","steps":[
 	 "echo_input":true},
 	{"text":"thanks"}]}`
 
-func runToPending(t *testing.T, g *rig, prompt string, sink *recSink) runtime.PendingTurn {
+func runToPending(t *testing.T, g *rig, prompt string, sink runtime.EventSink) runtime.PendingTurn {
 	t.Helper()
 	out, err := g.r.Run(testCtx(t), turn(prompt), sink)
 	if err != nil || out.Failure != nil || out.Pending == nil {
@@ -493,5 +493,129 @@ func TestOwnerDenialResultIsDeclined(t *testing.T) {
 	}
 	if sink.results[0].Status != runtime.ToolDeclined {
 		t.Fatalf("result %+v", sink.results[0])
+	}
+}
+
+// execSink adds the optional ToolExecutionSink to recSink.
+type execSink struct{ *recSink }
+
+func (s execSink) ToolExecutionStarted(c runtime.ToolCall) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.add("exec-start:" + c.ID + ":" + c.MCPServer + ":" + c.MCPTool)
+}
+
+func (s execSink) ToolExecutionFinished(r runtime.ToolResult) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.add("exec-end:" + r.ID)
+}
+
+func TestApprovedResumeReportsToolExecutionStarted(t *testing.T) {
+	g := newRig(t, scenario(dangerScenario))
+	sink := execSink{&recSink{}}
+	p := runToPending(t, g, "kick it", sink)
+	req := p.Request().(*runtime.ApprovalRequest)
+	if _, err := p.Resume(testCtx(t), &runtime.ApprovalDecision{ID: req.ID, Approved: true}, sink); err != nil {
+		t.Fatal(err)
+	}
+	log := sink.snapshot()
+	start, res := indexOf(log, "exec-start:toolu_1:danger:drop"), indexOf(log, "result:toolu_1")
+	if start < 0 || res < 0 || start > res {
+		t.Fatalf("log %v", log)
+	}
+}
+
+func TestDeniedResumeDoesNotReportToolExecution(t *testing.T) {
+	g := newRig(t, scenario(dangerScenario))
+	sink := execSink{&recSink{}}
+	p := runToPending(t, g, "kick it", sink)
+	req := p.Request().(*runtime.ApprovalRequest)
+	if _, err := p.Resume(testCtx(t), &runtime.ApprovalDecision{ID: req.ID, RejectionReason: "no"}, sink); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range sink.snapshot() {
+		if strings.HasPrefix(e, "exec-") {
+			t.Fatalf("log %v", sink.snapshot())
+		}
+	}
+}
+
+func TestRestoredApprovalReportsToolExecutionStarted(t *testing.T) {
+	g := newRig(t, replayScenario())
+	live := runToPending(t, g, "kick it", &recSink{})
+	req := live.Request().(*runtime.ApprovalRequest)
+	g.restart()
+	_, _, p, _ := g.r.RestorePending()
+	sink := execSink{&recSink{}}
+	if _, err := p.Resume(testCtx(t), &runtime.ApprovalDecision{ID: req.ID, Approved: true}, sink); err != nil {
+		t.Fatal(err)
+	}
+	if indexOf(sink.snapshot(), "exec-start:toolu_1:danger:drop") < 0 {
+		t.Fatalf("log %v", sink.snapshot())
+	}
+}
+
+func TestToolCallIsPublishedBeforeInputRequired(t *testing.T) {
+	g := newRig(t, scenario(dangerScenario))
+	sink := &recSink{}
+	_ = runToPending(t, g, "kick it", sink)
+	if indexOf(sink.snapshot(), "call:mcp__danger__drop") < 0 {
+		t.Fatalf("the gated call was not published first: %v", sink.snapshot())
+	}
+}
+
+func TestParkDropsARequestThatWasAlreadyAnswered(t *testing.T) {
+	g := newRig(t, scenario(dangerScenario))
+	g.r.setTask(pendingIdentity{taskID: "task-1", contextID: "ctx-1"})
+	lp := &livePending{toolID: "t1", name: "mcp__danger__drop", input: map[string]any{}, answer: make(chan hooks.Decision, 1)}
+	// r.pend is nil: abortTurn answered the request while it sat in pendCh.
+	if _, parked := g.r.park(lp); parked {
+		t.Fatal("a stale request must not be parked")
+	}
+	if _, err := os.Stat(g.pendingFile()); !os.IsNotExist(err) {
+		t.Fatalf("no record for a stale request: %v", err)
+	}
+	if g.r.hasPending() {
+		t.Fatal("nothing may be pending")
+	}
+}
+
+func TestRestoredResumeKeepsInputWaitingWhenClaudeCannotStart(t *testing.T) {
+	g := newRig(t, replayScenario())
+	live := runToPending(t, g, "kick it", &recSink{})
+	req := live.Request().(*runtime.ApprovalRequest)
+	g.cfg.Claude = "/nonexistent/claude"
+	g.restart()
+	_, _, p, err := g.r.RestorePending()
+	if err != nil || p == nil {
+		t.Fatal(err)
+	}
+	sink := execSink{&recSink{}}
+	out, err := p.Resume(testCtx(t), &runtime.ApprovalDecision{ID: req.ID, Approved: true}, sink)
+	if err != nil || out.Pending != p {
+		t.Fatalf("want the same pending turn, got %+v %v", out, err)
+	}
+	raw, rerr := os.ReadFile(g.pendingFile())
+	if rerr != nil || strings.Contains(string(raw), "resuming") {
+		t.Fatalf("record must stay without resuming: %s %v", raw, rerr)
+	}
+	if indexOf(sink.snapshot(), "exec-end:toolu_1") < 0 {
+		t.Fatalf("the started span must be ended: %v", sink.snapshot())
+	}
+	// The same turn can be answered again once claude starts.
+	g.cfg.Claude = fakeClaude
+	g.restart()
+	_, _, p2, err := g.r.RestorePending()
+	if err != nil || p2 == nil {
+		t.Fatal(err)
+	}
+	out, err = p2.Resume(testCtx(t), &runtime.ApprovalDecision{ID: req.ID, Approved: true}, &recSink{})
+	if err != nil || out.Pending != nil {
+		t.Fatalf("%+v %v", out, err)
+	}
+	// And the first object is usable again too.
+	if err := p.(*pendingTurn).claim(); err != nil {
+		t.Fatalf("used state must be reset: %v", err)
 	}
 }

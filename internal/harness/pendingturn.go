@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -102,6 +103,10 @@ func (r *Runner) markReplay(lp *livePending) bool {
 // cannot be asked (a malformed question, a failed write) the hook is denied and the turn goes on.
 func (r *Runner) park(lp *livePending) (runtime.Outcome, bool) {
 	r.mu.Lock()
+	if r.pend != lp { // answered while it sat in pendCh (abortTurn)
+		r.mu.Unlock()
+		return runtime.Outcome{}, false
+	}
 	rec := pendingRecord{
 		Version: 1, TaskID: r.task.taskID, ContextID: r.task.contextID, Origin: r.task.origin,
 		SessionID: r.sessID, RequestID: uuid.NewString(), Tool: pendingTool{ID: lp.toolID, Name: lp.name, Input: lp.input},
@@ -169,6 +174,15 @@ func (p *pendingTurn) Resume(ctx context.Context, response runtime.InputResponse
 		return runtime.Outcome{}, err
 	}
 	r.setTask(pendingIdentity{taskID: p.rec.TaskID, contextID: p.rec.ContextID, origin: p.rec.Origin})
+	telemetry, observed := sink.(runtime.ToolExecutionSink)
+	executing := observed
+	if d, ok := response.(*runtime.ApprovalDecision); ok {
+		executing = observed && d.Approved
+	}
+	if executing {
+		server, tool := splitMCPName(p.rec.Tool.Name)
+		telemetry.ToolExecutionStarted(runtime.ToolCall{ID: p.rec.Tool.ID, Name: p.rec.Tool.Name, Arguments: p.rec.Tool.Input, MCPServer: server, MCPTool: tool})
+	}
 	behavior, updated, reason := p.rec.hookDecision(response)
 	if d, ok := response.(*runtime.ApprovalDecision); ok && d.Approved { // the call may run now: a restart from here on must not replay it
 		rec := p.rec
@@ -203,6 +217,23 @@ func (p *pendingTurn) Resume(ctx context.Context, response runtime.InputResponse
 			replay = &replayAllow{name: p.rec.Tool.Name, input: p.rec.Tool.Input}
 		}
 		out, err = r.drive(ctx, sink, p.rec.SessionID, prompt, replay)
+	}
+	var startErr *startError
+	if p.live == nil && errors.As(err, &startErr) {
+		// No claude ran: keep the input waiting, like kagent's processStartError handling.
+		if executing {
+			telemetry.ToolExecutionFinished(runtime.ToolResult{ID: p.rec.Tool.ID, Status: runtime.ToolDeclined})
+		}
+		rec := p.rec
+		rec.Resuming = false
+		if serr := savePending(r.cfg.StateDir, r.cfg.MaxEventBytes, &rec); serr != nil {
+			return runtime.Outcome{}, errors.Join(err, serr)
+		}
+		p.mu.Lock()
+		p.used = false
+		p.mu.Unlock()
+		slog.Error("failed to start claude replay; input remains waiting", "error", err)
+		return runtime.Outcome{Pending: p}, nil
 	}
 	if out.Pending == nil {
 		if cerr := clearPending(r.cfg.StateDir); cerr != nil && err == nil {
