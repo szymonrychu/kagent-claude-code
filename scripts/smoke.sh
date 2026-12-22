@@ -26,6 +26,10 @@ entrypoint=$(docker inspect --format '{{json .Config.Entrypoint}}' "$img")
 managed=$(docker run --rm --entrypoint sh "$img" -c 'stat -c "%u %a" /etc/claude-code/managed-settings.json && cat /etc/claude-code/managed-settings.json')
 echo "$managed" | head -1 | grep -qx '0 644' || fail "managed-settings.json is not root-owned 0644"
 echo "$managed" | grep -q RemoteTrigger || fail "managed-settings.json lacks the deny rules"
+docker run --rm --user 65532:65532 --entrypoint sh "$img" -c 'test -x /etc/claude-code && cat /etc/claude-code/managed-settings.json' | grep -q RemoteTrigger \
+  || fail "uid 65532 cannot read the managed settings"
+docker run --rm --user 65532:65532 --entrypoint claude "$img" --version | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+' \
+  || fail "uid 65532 cannot run claude"
 
 # The binary itself: -h prints the flags and exits 0.
 docker run --rm --entrypoint kagent-claude "$img" -h 2>&1 | grep -q -- '-check' || fail "kagent-claude -h does not list -check"

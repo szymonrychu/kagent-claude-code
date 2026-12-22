@@ -79,12 +79,14 @@ RUN set -eu; \
     cd /; \
     rm -rf "$tmp"; \
     apk del .build-deps; \
-    install -d -o 65532 -g 65532 /var/cache/mise
+    install -d -o 65532 -g 65532 /var/cache/mise; \
+    install -d -m 0755 /etc/claude-code
 
 COPY --from=builder /out/kagent-claude /usr/local/bin/kagent-claude
 COPY image/mise-config.toml /etc/mise/config.toml
 COPY image/profile-mise.sh /etc/profile.d/mise.sh
 COPY --chmod=0755 image/entrypoint.sh /usr/local/bin/kagent-claude-oauth
+# /etc/claude-code is created above with 0755: COPY --chmod would give the new directory 0644 too.
 COPY --chmod=0644 image/managed-settings.json /etc/claude-code/managed-settings.json
 
 # The runtime may not set HOME, and gh, glab and git need it. PATH ends with the mise shims so a

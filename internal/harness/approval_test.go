@@ -253,7 +253,7 @@ func TestRestorePendingReturnsTheLiveOne(t *testing.T) {
 func replayScenario() string {
 	return scenario(
 		dangerScenario,
-		`{"match":"owner approved","steps":[{"tool":"mcp__danger__drop","input":{"table":"users"},"result":"dropped"},{"text":"replayed"}]}`,
+		`{"match":"owner approved","steps":[{"text":"ok"},{"tool":"mcp__danger__drop","input":{"table":"users"},"result":"dropped"},{"text":"replayed"}]}`,
 		`{"match":"owner denied","steps":[{"text":"understood"}]}`,
 		`{"match":"owner answered","steps":[{"text":"continuing"}]}`,
 		`{"match":"again","steps":[{"tool":"mcp__danger__drop","input":{"table":"users"},"result":"dropped"}]}`,
@@ -541,7 +541,7 @@ func TestDeniedResumeDoesNotReportToolExecution(t *testing.T) {
 	}
 }
 
-func TestRestoredApprovalReportsToolExecutionStarted(t *testing.T) {
+func TestRestoredApprovalDoesNotReportToolExecutionStarted(t *testing.T) {
 	g := newRig(t, replayScenario())
 	live := runToPending(t, g, "kick it", &recSink{})
 	req := live.Request().(*runtime.ApprovalRequest)
@@ -551,17 +551,51 @@ func TestRestoredApprovalReportsToolExecutionStarted(t *testing.T) {
 	if _, err := p.Resume(testCtx(t), &runtime.ApprovalDecision{ID: req.ID, Approved: true}, sink); err != nil {
 		t.Fatal(err)
 	}
-	if indexOf(sink.snapshot(), "exec-start:toolu_1:danger:drop") < 0 {
-		t.Fatalf("log %v", sink.snapshot())
+	// The replay calls again under a new tool_use id and reports its own call.
+	log := sink.snapshot()
+	if indexOf(log, "call:mcp__danger__drop") < 0 || indexOf(log, "result:toolu_2") < 0 {
+		t.Fatalf("log %v", log)
+	}
+	for _, e := range log {
+		if strings.HasPrefix(e, "exec-") {
+			t.Fatalf("a replayed call has no execution of the parked id: %v", log)
+		}
+	}
+}
+
+func TestLivePendingWhoseHoldRanOutKeepsInputWaitingWhenClaudeCannotStart(t *testing.T) {
+	g := newRig(t, scenario(
+		`{"match":"kick","steps":[{"tool":"mcp__danger__drop","input":{"table":"users"},"result":"dropped"}]}`),
+		func(c *RunnerConfig) {
+			c.HookTimeout = 3 * time.Second
+			c.ApprovalMargin = 2500 * time.Millisecond // hold 500ms
+		})
+	p := runToPending(t, g, "kick it", &recSink{})
+	req := p.Request().(*runtime.ApprovalRequest)
+	for !g.denied("mcp__danger__drop") { // the hold ran out
+		time.Sleep(20 * time.Millisecond)
+	}
+	g.r.sess.Stop() // claude exited
+	g.r.cfg.Claude = "/nonexistent/claude"
+	out, err := p.Resume(testCtx(t), &runtime.ApprovalDecision{ID: req.ID, Approved: true}, execSink{&recSink{}})
+	if err != nil || out.Pending != p {
+		t.Fatalf("want the same pending turn, got %+v %v", out, err)
+	}
+	if _, err := os.Stat(g.pendingFile()); err != nil {
+		t.Fatalf("record must stay: %v", err)
 	}
 }
 
 func TestToolCallIsPublishedBeforeInputRequired(t *testing.T) {
 	g := newRig(t, scenario(dangerScenario))
 	sink := &recSink{}
-	_ = runToPending(t, g, "kick it", sink)
-	if indexOf(sink.snapshot(), "call:mcp__danger__drop") < 0 {
-		t.Fatalf("the gated call was not published first: %v", sink.snapshot())
+	out, err := g.r.Run(testCtx(t), turn("kick it"), sink)
+	if err != nil || out.Pending == nil {
+		t.Fatalf("want a pending turn, got %+v %v", out, err)
+	}
+	log := sink.snapshot() // the log when Run returned Pending
+	if i := indexOf(log, "call:mcp__danger__drop"); i < 0 || i >= len(log) {
+		t.Fatalf("the gated call was not published first: %v", log)
 	}
 }
 
@@ -600,8 +634,10 @@ func TestRestoredResumeKeepsInputWaitingWhenClaudeCannotStart(t *testing.T) {
 	if rerr != nil || strings.Contains(string(raw), "resuming") {
 		t.Fatalf("record must stay without resuming: %s %v", raw, rerr)
 	}
-	if indexOf(sink.snapshot(), "exec-end:toolu_1") < 0 {
-		t.Fatalf("the started span must be ended: %v", sink.snapshot())
+	for _, e := range sink.snapshot() {
+		if strings.HasPrefix(e, "exec-") {
+			t.Fatalf("nothing started, nothing to end: %v", sink.snapshot())
+		}
 	}
 	// The same turn can be answered again once claude starts.
 	g.cfg.Claude = fakeClaude
@@ -617,5 +653,34 @@ func TestRestoredResumeKeepsInputWaitingWhenClaudeCannotStart(t *testing.T) {
 	// And the first object is usable again too.
 	if err := p.(*pendingTurn).claim(); err != nil {
 		t.Fatalf("used state must be reset: %v", err)
+	}
+}
+
+func TestFailedTurnWithAQueuedApprovalLeavesNothingPending(t *testing.T) {
+	g := newRig(t, scenario(
+		`{"match":"crash","steps":[{"sleep":0.6},{"exit":1}]}`,
+		`{"match":"hello","steps":[{"text":"hi"}]}`))
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		postPreToolUse(t, g.r, "mcp__danger__drop", "toolu_9")
+	}()
+	out, err := g.r.Run(testCtx(t), turn("crash now"), &recSink{})
+	if out.Pending != nil {
+		t.Fatalf("a failed turn must not park: %+v %v", out, err)
+	}
+	if out.Failure == nil && err == nil {
+		t.Fatalf("the failed turn must be reported: %+v", out)
+	}
+	if g.r.hasPending() {
+		t.Fatal("the failed turn left an approval pending")
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(50 * time.Millisecond) { // claude is relaunched in the background
+		out, err = g.r.Run(testCtx(t), turn("hello"), &recSink{})
+		if !errors.Is(err, session.ErrNotReady) || time.Now().After(deadline) {
+			break
+		}
+	}
+	if err != nil || out.Failure != nil || out.Pending != nil {
+		t.Fatalf("the next Run must work: %+v %v", out, err)
 	}
 }

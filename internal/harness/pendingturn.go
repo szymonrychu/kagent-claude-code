@@ -175,10 +175,15 @@ func (p *pendingTurn) Resume(ctx context.Context, response runtime.InputResponse
 	}
 	r.setTask(pendingIdentity{taskID: p.rec.TaskID, contextID: p.rec.ContextID, origin: p.rec.Origin})
 	telemetry, observed := sink.(runtime.ToolExecutionSink)
-	executing := observed
+	approved := false
 	if d, ok := response.(*runtime.ApprovalDecision); ok {
-		executing = observed && d.Approved
+		approved = d.Approved
 	}
+	// Only a live hook that still waits runs the call under its own tool_use id. A replay
+	// (restored record, hold ended, ask-user) calls again under a new id with its own ToolCall.
+	r.mu.Lock()
+	executing := observed && approved && p.live != nil && !p.live.replay
+	r.mu.Unlock()
 	if executing {
 		server, tool := splitMCPName(p.rec.Tool.Name)
 		telemetry.ToolExecutionStarted(runtime.ToolCall{ID: p.rec.Tool.ID, Name: p.rec.Tool.Name, Arguments: p.rec.Tool.Input, MCPServer: server, MCPTool: tool})
@@ -219,8 +224,8 @@ func (p *pendingTurn) Resume(ctx context.Context, response runtime.InputResponse
 		out, err = r.drive(ctx, sink, p.rec.SessionID, prompt, replay)
 	}
 	var startErr *startError
-	if p.live == nil && errors.As(err, &startErr) {
-		// No claude ran: keep the input waiting, like kagent's processStartError handling.
+	if !handled && errors.As(err, &startErr) {
+		// The answer reached no live hook and no claude ran: keep the input waiting, like kagent's processStartError handling.
 		if executing {
 			telemetry.ToolExecutionFinished(runtime.ToolResult{ID: p.rec.Tool.ID, Status: runtime.ToolDeclined})
 		}

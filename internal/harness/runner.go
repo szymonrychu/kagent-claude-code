@@ -356,6 +356,7 @@ func (r *Runner) consume(ctx context.Context, sink runtime.EventSink, sess *sess
 				return runtime.Outcome{}, errors.Join(err, r.abortTurn(sess, sink, turnID))
 			}
 			if done {
+				r.dropPending()
 				return out, nil
 			}
 		}
@@ -363,6 +364,9 @@ func (r *Runner) consume(ctx context.Context, sink runtime.EventSink, sess *sess
 		case <-r.evWake:
 		case lp := <-r.pendCh:
 			if out, done, err := r.publishGatedCall(ctx, sink, sess, turnID, lp); done || err != nil {
+				if done {
+					r.dropPending()
+				}
 				return out, err
 			}
 			if out, parked := r.park(lp); parked {
@@ -374,6 +378,7 @@ func (r *Runner) consume(ctx context.Context, sink runtime.EventSink, sess *sess
 			dead = nil
 			deadTimer = time.After(deadGrace)
 		case <-deadTimer:
+			r.dropPending()
 			return runtime.Outcome{}, errors.New("claude exited before the turn ended")
 		}
 	}
@@ -494,11 +499,7 @@ func (r *Runner) cancelTurn(sess *session.Session, sink runtime.ModelCallSink, t
 // abortTurn denies a waiting hook, interrupts the turn, waits for it to end and reports the
 // model usage seen meanwhile.
 func (r *Runner) abortTurn(sess *session.Session, sink runtime.ModelCallSink, turnID string) error {
-	r.answerLive(hooks.Decision{Behavior: hooks.Deny, Reason: denyCanceled})
-	select { // a request still queued was answered above
-	case <-r.pendCh:
-	default:
-	}
+	r.dropPending()
 	ctx, cancel := context.WithTimeout(context.Background(), max(interruptWait, r.cfg.InterruptGrace))
 	defer cancel()
 	err := sess.Interrupt(ctx)
@@ -561,6 +562,16 @@ func (r *Runner) Deliver(text string, lane session.Lane) (session.Delivery, erro
 }
 
 // --- helpers shared with the pending turn ---
+
+// dropPending denies the live hook request and discards one still queued, so a turn that ends
+// never leaves an approval pending.
+func (r *Runner) dropPending() {
+	r.answerLive(hooks.Decision{Behavior: hooks.Deny, Reason: denyCanceled})
+	select { // a request still queued was answered above
+	case <-r.pendCh:
+	default:
+	}
+}
 
 func (r *Runner) answerLive(d hooks.Decision) {
 	r.mu.Lock()
