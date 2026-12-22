@@ -29,3 +29,8 @@
   CGO_ENABLED=0); the PTY tests were not run with the race detector locally. `go mod tidy` could
   not finish offline, so go.mod was edited by hand (creack/pty, x/sys direct); run tidy in CI.
 - 2026-12-22 The hooks Decider (PreToolUse allow/deny/ask, long timeout) is the seam PR 2's approvals plug into.
+- 2026-12-22 The PTY process group is killed while the leader is still a zombie (`waitid` with
+  `WNOWAIT`, then SIGKILL `-pid`, then reap): only then can the group id not be reused, and a
+  tool's children must not outlive a crashed claude. Do not simplify back to a plain `cmd.Wait`.
+- 2026-12-22 Text Claude still has queued when a turn is interrupted runs as the next turn, like
+  after a normal end (ccw fake `send_queued`); the fake's `drop_queue` option covers the drop path.

@@ -139,14 +139,21 @@ func (p *Process) readLoop() {
 
 func (p *Process) waitLoop() {
 	// While the leader is a zombie its pid, hence the group id, cannot be reused: kill what the
-	// group left behind (a tool's children) before reaping.
+	// group left behind (a tool's children) before reaping. The reap then holds sigMu so no
+	// signal races it. Without waitid (non-Linux, an error) the wait runs unlocked and only the
+	// flag is set under the lock: the pid-reuse window is accepted rather than blocking Close.
 	if waitExited(p.Pid()) {
 		p.signalGroup(syscall.SIGKILL)
+		p.sigMu.Lock()
+		_ = p.cmd.Wait()
+		p.reaped = true
+		p.sigMu.Unlock()
+	} else {
+		_ = p.cmd.Wait()
+		p.sigMu.Lock()
+		p.reaped = true
+		p.sigMu.Unlock()
 	}
-	p.sigMu.Lock()
-	_ = p.cmd.Wait()
-	p.reaped = true
-	p.sigMu.Unlock()
 	code := p.cmd.ProcessState.ExitCode()
 	// Drain what the child said last; a grandchild holding the slave must not hold us up.
 	select {
