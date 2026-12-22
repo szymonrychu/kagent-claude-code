@@ -1,0 +1,120 @@
+package session
+
+import (
+	"sync"
+
+	"github.com/szymonrychu/kagent-claude-code/internal/transcript"
+)
+
+// EventType tells what happened in a session.
+type EventType string
+
+// Event types.
+const (
+	// EventSessionStarted: claude is up and ready (ClaudeSessionID set).
+	EventSessionStarted EventType = "session_started"
+	// EventSessionDead: claude could not be (re)started or kept alive (Reason).
+	EventSessionDead EventType = "session_dead"
+	// EventTurnStarted: a turn took the slot (TurnID, Text is the prompt).
+	EventTurnStarted EventType = "turn_started"
+	// EventTurnCompleted: the Stop hook ended the turn (Text is the redacted final text).
+	EventTurnCompleted EventType = "turn_completed"
+	// EventTurnFailed: the turn ended without a result (Reason: a fatal pattern, claude_exited,
+	// turn_max_duration or session_stopped).
+	EventTurnFailed EventType = "turn_failed"
+	// EventTurnInterrupted: the turn was interrupted.
+	EventTurnInterrupted EventType = "turn_interrupted"
+	// EventMessageDelivered: a message typed into a running turn reached the transcript.
+	EventMessageDelivered EventType = "message_delivered"
+	// EventMessageDropped: a message was not delivered (Reason: not_delivered, claude_exited).
+	EventMessageDropped EventType = "message_dropped"
+	// EventAssistantText, EventToolCall, EventToolResult and EventUsage come from the
+	// transcript while a turn runs.
+	EventAssistantText EventType = "assistant_text"
+	EventToolCall      EventType = "tool_call"
+	EventToolResult    EventType = "tool_result"
+	EventUsage         EventType = "usage"
+)
+
+// Event is one thing that happened; only the fields of its Type are set. Text and tool payloads
+// are redacted.
+type Event struct {
+	Type            EventType
+	TurnID          string
+	MessageID       string
+	ClaudeSessionID string
+	Text            string
+	Reason          string
+	ToolID          string
+	ToolName        string
+	Input           any
+	IsError         bool
+	Model           string
+	Usage           transcript.TokenUsage
+}
+
+// Listener receives session events one at a time, in order, from a dedicated goroutine, so it
+// may call back into the Session (Submit, Deliver, Interrupt, Stop).
+type Listener interface {
+	OnEvent(Event)
+}
+
+// ListenerFunc adapts a function to Listener.
+type ListenerFunc func(Event)
+
+// OnEvent implements Listener.
+func (f ListenerFunc) OnEvent(e Event) { f(e) }
+
+// dispatcher delivers events in order through an unbounded queue, so emitting never blocks.
+type dispatcher struct {
+	l      Listener
+	mu     sync.Mutex
+	cond   *sync.Cond
+	queue  []Event
+	closed bool
+	done   chan struct{}
+}
+
+func newDispatcher(l Listener) *dispatcher {
+	d := &dispatcher{l: l, done: make(chan struct{})}
+	d.cond = sync.NewCond(&d.mu)
+	go d.run()
+	return d
+}
+
+func (d *dispatcher) emit(e Event) {
+	d.mu.Lock()
+	if !d.closed {
+		d.queue = append(d.queue, e)
+		d.cond.Signal()
+	}
+	d.mu.Unlock()
+}
+
+// close delivers what is queued, then stops; it does not wait, so a listener may call Stop.
+func (d *dispatcher) close() {
+	d.mu.Lock()
+	d.closed = true
+	d.cond.Signal()
+	d.mu.Unlock()
+}
+
+func (d *dispatcher) run() {
+	defer close(d.done)
+	for {
+		d.mu.Lock()
+		for len(d.queue) == 0 && !d.closed {
+			d.cond.Wait()
+		}
+		if len(d.queue) == 0 {
+			d.mu.Unlock()
+			return
+		}
+		e := d.queue[0]
+		d.queue = d.queue[1:]
+		d.mu.Unlock()
+		if d.l != nil {
+			d.l.OnEvent(e)
+		}
+	}
+}

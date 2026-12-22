@@ -11,3 +11,19 @@
   sha image as `X.Y.Z`; version source is CHANGELOG only (no VERSION file).
 - 2026-12-09 Harbor push uses 10MB blob chunks (and blob-max): through Cloudflare the upload runs
   ~300KB/s, so 50MB chunks exceeded the 100s origin timeout (HTTP 524, client disconnects).
+- 2026-12-22 PTY core (S-90, decision 317): interactive claude in a PTY, never `claude -p` (print
+  mode assembles a different harness); the TUI is only read for boot dialogs, ready markers, fatal
+  patterns and open dialogs, turn results come from the Stop hook and the transcript.
+- 2026-12-22 Hooks are Claude `http` hooks served by a loopback `internal/hooks` server (bearer
+  token written into the 0600 `--settings` file), not a relay binary like ccw-hook: no extra binary
+  in the image and PreToolUse can block on the HTTP request (timeout 86400s). The decision is a
+  pluggable `Decider`; an error or panic answers deny (fail closed).
+- 2026-12-22 Prompts carry markers `<!-- kagent turn: ID -->` and `<!-- kagent message: ID -->`
+  (ccw used `ccw turn`); a Stop whose session id or last seen turn marker names something else is
+  ignored, which is how a stale Stop of the previous turn is told apart.
+- 2026-12-22 Only two message lanes (regular = Enter, queued by Claude to the next tool boundary;
+  interrupt = Ctrl+Enter CSI-u `ESC[13;5u`, send now). A message not seen in the transcript when
+  its turn ends is reported dropped (`not_delivered`), never retyped as a new turn.
+- 2026-12-22 `go test -race` needs cgo and gcc, which the dev sandbox lacks (mise sets
+  CGO_ENABLED=0); the PTY tests were not run with the race detector locally. `go mod tidy` could
+  not finish offline, so go.mod was edited by hand (creack/pty, x/sys direct); run tidy in CI.
