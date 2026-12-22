@@ -91,6 +91,8 @@ type scenario struct {
 		NoFooter       bool     `json:"no_footer"`
 		Hang           bool     `json:"hang"`
 		NoSessionStart bool     `json:"no_session_start"`
+		// StartDelay is a silent wait before the first output (a slow process start).
+		StartDelay float64 `json:"start_delay_seconds"`
 	} `json:"boot"`
 	Turns []turnSpec `json:"turns"`
 }
@@ -250,6 +252,7 @@ func (f *fake) boot() error {
 		}
 	}()
 	start := time.Now()
+	time.Sleep(time.Duration(f.sc.Boot.StartDelay * float64(time.Second)))
 	f.emit("\x1b[1;38;5;208mClaude Code (fake)\x1b[0m\r\n")
 	for _, d := range f.sc.Boot.Dialogs {
 		f.emit(dialogText[d])

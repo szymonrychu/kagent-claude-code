@@ -28,6 +28,9 @@ The Harness must now use `claude: {}` plus `workload.image`, no longer `byo: {}`
 
 ### Changed
 
+- Behaviour difference from kagent's stock image: this image keeps the managed deny list of the
+  current production oauth image (`RemoteTrigger`, `WebFetch`, `WebSearch`) in
+  `/etc/claude-code/managed-settings.json`.
 - The image runs as uid 65532 on alpine; a strict Claude version in the bootstrap config no longer
   fails the start (the version is only logged).
 

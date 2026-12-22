@@ -32,9 +32,9 @@ func TestRunCompletesTurnAndMapsEventsInOrder(t *testing.T) {
 	if _, err := uuid.Parse(sink.started[0]); err != nil {
 		t.Fatalf("continuation id %q is not a uuid", sink.started[0])
 	}
-	if !(indexOf(log, "text") < indexOf(log, "call:mcp__files__read") &&
-		indexOf(log, "call:mcp__files__read") < indexOf(log, "result:toolu_2") &&
-		indexOf(log, "result:toolu_2") < indexOf(log, "call:Bash")) {
+	if indexOf(log, "text") >= indexOf(log, "call:mcp__files__read") ||
+		indexOf(log, "call:mcp__files__read") >= indexOf(log, "result:toolu_2") ||
+		indexOf(log, "result:toolu_2") >= indexOf(log, "call:Bash") {
 		t.Fatalf("order: %v", log)
 	}
 	if got := sink.text.String(); !strings.Contains(got, "looking") || !strings.Contains(got, "all done") {

@@ -89,6 +89,7 @@ type Server struct {
 	mu       sync.RWMutex
 	handlers map[string][]Handler
 	decider  Decider
+	maxBody  int64
 }
 
 // GenerateToken returns a random bearer token.
@@ -110,7 +111,7 @@ func NewServer(token string) (*Server, error) {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &Server{token: token, listener: l, ctx: ctx, cancel: cancel, handlers: map[string][]Handler{}}
+	s := &Server{token: token, listener: l, ctx: ctx, cancel: cancel, handlers: map[string][]Handler{}, maxBody: MaxBodyBytes}
 	s.srv = &http.Server{
 		Handler:           http.HandlerFunc(s.serve),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -171,12 +172,20 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxBodyBytes))
+	s.mu.RLock()
+	limit := s.maxBody
+	s.mu.RUnlock()
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil {
 		var tooBig *http.MaxBytesError
-		if errors.As(err, &tooBig) {
+		switch {
+		case errors.As(err, &tooBig) && event == PreToolUse:
+			// An HTTP error is non-blocking for Claude Code, so the call would run: deny it.
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(decisionJSON(Decision{Behavior: Deny, Reason: "The tool call is too large for the approval hook."}))
+		case errors.As(err, &tooBig):
 			http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
-		} else {
+		default:
 			http.Error(w, "bad request", http.StatusBadRequest)
 		}
 		return
@@ -254,4 +263,11 @@ func decisionJSON(d Decision) []byte {
 		Out output `json:"hookSpecificOutput"`
 	}{out})
 	return b
+}
+
+// SetMaxBody sets the request body limit (default MaxBodyBytes).
+func (s *Server) SetMaxBody(n int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.maxBody = n
 }

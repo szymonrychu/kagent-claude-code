@@ -210,3 +210,13 @@ func indexOf(list []string, entry string) int {
 	}
 	return -1
 }
+
+// denied reports whether the fake claude saw a deny for tool.
+func (g *rig) denied(tool string) bool {
+	for _, m := range g.logLines() {
+		if m["event"] == "pretool" && m["tool"] == tool && m["decision"] == "deny" {
+			return true
+		}
+	}
+	return false
+}

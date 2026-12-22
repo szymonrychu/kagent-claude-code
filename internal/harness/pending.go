@@ -6,6 +6,7 @@ package harness
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -17,9 +18,8 @@ import (
 )
 
 const (
-	pendingFileName    = "pty-pending.json"
-	askUserQuestion    = "AskUserQuestion"
-	maxPendingFileSize = 4 << 20
+	pendingFileName = "pty-pending.json"
+	askUserQuestion = "AskUserQuestion"
 )
 
 type pendingTool struct {
@@ -71,16 +71,16 @@ func (r *pendingRecord) request() (runtime.InputRequest, error) {
 		return nil, err
 	}
 	if len(input.Questions) == 0 {
-		return nil, fmt.Errorf("Claude question has no questions")
+		return nil, errors.New("claude question has no questions")
 	}
 	request := &runtime.AskUserRequest{ID: r.RequestID}
 	seen := make(map[string]struct{}, len(input.Questions))
 	for i, q := range input.Questions {
 		if q.Question == "" {
-			return nil, fmt.Errorf("Claude question is empty")
+			return nil, errors.New("claude question is empty")
 		}
 		if _, ok := seen[q.Question]; ok {
-			return nil, fmt.Errorf("Claude question text is duplicated")
+			return nil, errors.New("claude question text is duplicated")
 		}
 		seen[q.Question] = struct{}{}
 		question := runtime.AskUserQuestion{ID: fmt.Sprintf("%s/%d", r.Tool.ID, i), Question: q.Question, Multiple: q.Multiple}
@@ -128,10 +128,11 @@ func (r *pendingRecord) checkResponse(response runtime.InputResponse) error {
 }
 
 const (
-	denyCanceled    = "The task was canceled."
-	denyOnePending  = "Only one approval at a time; retry this call after the pending one."
-	denyNoTask      = "Approval is not available outside an active task."
-	denyNoReasonGiv = "The owner denied this call."
+	denyCanceled     = "The task was canceled."
+	denyOnePending   = "Only one approval at a time; retry this call after the pending one."
+	denyStillPending = "Approval is still pending; the owner's answer will be replayed."
+	denyNoTask       = "Approval is not available outside an active task."
+	denyNoReasonGiv  = "The owner denied this call."
 )
 
 // hookDecision turns the owner's response into the answer of the waiting PreToolUse hook. An
@@ -200,7 +201,7 @@ func equalInput(a, b map[string]any) bool {
 	return err == nil && bytes.Equal(left, right)
 }
 
-func loadPending(dir string) (*pendingRecord, error) {
+func loadPending(dir string, limit int) (*pendingRecord, error) {
 	path := filepath.Join(dir, pendingFileName)
 	info, err := os.Lstat(path)
 	if os.IsNotExist(err) {
@@ -209,7 +210,7 @@ func loadPending(dir string) (*pendingRecord, error) {
 	if err != nil {
 		return nil, fmt.Errorf("inspect pending record: %w", err)
 	}
-	if !info.Mode().IsRegular() || info.Size() > maxPendingFileSize {
+	if !info.Mode().IsRegular() || info.Size() > int64(limit) {
 		return nil, fmt.Errorf("invalid pending record file")
 	}
 	data, err := os.ReadFile(path)
@@ -231,7 +232,7 @@ func loadPending(dir string) (*pendingRecord, error) {
 	return &r, nil
 }
 
-func savePending(dir string, r *pendingRecord) error {
+func savePending(dir string, limit int, r *pendingRecord) error {
 	if err := r.validate(); err != nil {
 		return err
 	}
@@ -239,7 +240,7 @@ func savePending(dir string, r *pendingRecord) error {
 	if err != nil {
 		return fmt.Errorf("encode pending record: %w", err)
 	}
-	if len(data) > maxPendingFileSize {
+	if len(data) > limit {
 		return fmt.Errorf("pending record exceeds size limit")
 	}
 	return replacePrivateFile(filepath.Join(dir, pendingFileName), data)

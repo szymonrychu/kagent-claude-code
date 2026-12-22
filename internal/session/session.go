@@ -246,12 +246,13 @@ func (s *Session) boot(ctx context.Context) error {
 		if attempt > 0 {
 			slog.Warn("claude did not boot, relaunching once", "reason", code)
 		}
+		base := s.ring.Written() // the ring keeps its count across launches
 		proc, err := s.spawn(s.transcriptPath() != "")
 		if err != nil {
 			s.die("spawn_failed")
 			return &BootError{Code: "spawn_failed", Tail: s.cfg.Redactor.Redact(err.Error())}
 		}
-		code = s.bootWait(ctx, proc)
+		code = s.bootWait(ctx, proc, base)
 		if code == "ready" {
 			s.mu.Lock()
 			if s.stopping {
@@ -336,8 +337,8 @@ func (s *Session) spawn(resume bool) (*pty.Process, error) {
 	return proc, nil
 }
 
-// bootWait returns ready, boot_timeout, boot_exited or stopped.
-func (s *Session) bootWait(ctx context.Context, proc *pty.Process) string {
+// bootWait waits for output past base (the ring count before the launch) and returns ready, boot_timeout, boot_exited or stopped.
+func (s *Session) bootWait(ctx context.Context, proc *pty.Process, base int64) string {
 	t := s.cfg.Timings
 	start := time.Now()
 	deadline := start.Add(t.BootTimeout)
@@ -383,7 +384,8 @@ func (s *Session) bootWait(ctx context.Context, proc *pty.Process) string {
 				break
 			}
 		}
-		quiet := now.Sub(lastChange) >= t.IdleReady
+		// Silence before the first byte is a slow start, not a ready prompt.
+		quiet := lastWritten > base && now.Sub(lastChange) >= t.IdleReady
 		if (marker || quiet || seen) && now.Sub(start) >= t.MinBoot {
 			return "ready"
 		}

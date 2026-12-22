@@ -70,7 +70,7 @@ func TestProtectedMCPToolParksApprovalAndResumeApproves(t *testing.T) {
 		t.Fatalf("resume: %+v %v", out, err)
 	}
 	if len(sink.results) != 1 || sink.results[0].Result != "dropped" || sink.results[0].IsError {
-		t.Fatalf("results %+v", sink.results)
+		t.Fatalf("results %+v log %v", sink.results, sink.snapshot())
 	}
 	if !strings.Contains(sink.text.String(), "done") {
 		t.Fatalf("text %q", sink.text.String())
@@ -398,3 +398,100 @@ func slicesEqual(got []string, want ...string) bool {
 }
 
 var _ = time.Second
+
+func TestIsProtectedMatchesServerPrefixes(t *testing.T) {
+	r := &Runner{protected: map[string]bool{"k8s_": true, "k8s__prod": true, "danger": true}}
+	for tool, want := range map[string]bool{
+		"AskUserQuestion":     true,
+		"mcp__danger__drop":   true,
+		"mcp__danger__":       false,
+		"mcp__dangerous__x":   false,
+		"mcp__k8s___list":     true,
+		"mcp__k8s__prod__get": true,
+		"mcp__k8s__get":       false,
+		"Bash":                false,
+	} {
+		if got := r.isProtected(tool); got != want {
+			t.Errorf("isProtected(%q) = %v, want %v", tool, got, want)
+		}
+	}
+}
+
+func TestOversizedPreToolUseIsDenied(t *testing.T) {
+	g := newRig(t, scenario(), func(c *RunnerConfig) { c.MaxEventBytes = 64 << 10 })
+	big := `{"tool_name":"Bash","tool_use_id":"t1","tool_input":{"command":"` + strings.Repeat("a", 80<<10) + `"}}`
+	req, _ := http.NewRequest(http.MethodPost, g.r.hooks.URL(hooks.PreToolUse), strings.NewReader(big))
+	req.Header.Set("Authorization", "Bearer "+g.r.hooks.Token())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	b, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(b), `"permissionDecision":"deny"`) {
+		t.Fatalf("status %d body %s", resp.StatusCode, b)
+	}
+}
+
+func TestHoldEndsInADenyBeforeTheHookTimeoutAndResumeReplays(t *testing.T) {
+	g := newRig(t, replayScenario(), func(c *RunnerConfig) {
+		c.HookTimeout = 3 * time.Second
+		c.ApprovalMargin = 2500 * time.Millisecond // hold 500ms
+	})
+	sink := &recSink{}
+	start := time.Now()
+	p := runToPending(t, g, "kick it", sink)
+	req := p.Request().(*runtime.ApprovalRequest)
+	// The hold ends in a deny, which the fake logs as the call's decision.
+	deadline := time.Now().Add(5 * time.Second)
+	for !g.denied("mcp__danger__drop") {
+		if time.Now().After(deadline) {
+			t.Fatal("the hook was never denied")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if time.Since(start) >= 3*time.Second {
+		t.Fatalf("deny came after %v, not before the hook timeout", time.Since(start))
+	}
+	if _, _, again, err := g.r.RestorePending(); err != nil || again != p {
+		t.Fatalf("the turn must stay pending: %v %v", again, err)
+	}
+	if _, err := os.Stat(g.pendingFile()); err != nil {
+		t.Fatalf("record must stay: %v", err)
+	}
+
+	out, err := p.Resume(testCtx(t), &runtime.ApprovalDecision{ID: req.ID, Approved: true}, sink)
+	if err != nil || out.Pending != nil || out.Failure != nil {
+		t.Fatalf("resume: %+v %v", out, err)
+	}
+	prompts := g.prompts()
+	if last := prompts[len(prompts)-1]; !strings.Contains(last, "The owner approved your pending call to mcp__danger__drop") {
+		t.Fatalf("replay prompt %q", last)
+	}
+	if len(sink.results) != 2 || sink.results[0].Status != runtime.ToolDeclined || sink.results[1].Result != "dropped" ||
+		sink.results[1].Status == runtime.ToolDeclined {
+		t.Fatalf("results %+v log %v", sink.results, sink.snapshot())
+	}
+	if !strings.Contains(sink.text.String(), "replayed") {
+		t.Fatalf("text %q", sink.text.String())
+	}
+	if _, err := os.Stat(g.pendingFile()); !os.IsNotExist(err) {
+		t.Fatalf("record must be cleared: %v", err)
+	}
+	if n := len(g.launches()); n != 1 {
+		t.Fatalf("the live session is reused, launches = %d", n)
+	}
+}
+
+func TestOwnerDenialResultIsDeclined(t *testing.T) {
+	g := newRig(t, scenario(dangerScenario))
+	sink := &recSink{}
+	p := runToPending(t, g, "kick it", sink)
+	req := p.Request().(*runtime.ApprovalRequest)
+	if _, err := p.Resume(testCtx(t), &runtime.ApprovalDecision{ID: req.ID, RejectionReason: "no"}, sink); err != nil {
+		t.Fatal(err)
+	}
+	if sink.results[0].Status != runtime.ToolDeclined {
+		t.Fatalf("result %+v", sink.results[0])
+	}
+}

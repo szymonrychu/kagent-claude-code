@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -20,8 +22,13 @@ func (r *Runner) isProtected(tool string) bool {
 	if tool == askUserQuestion {
 		return true
 	}
-	server, _ := splitMCPName(tool)
-	return server != "" && r.protected[server]
+	for server := range r.protected {
+		prefix := "mcp__" + server + "__"
+		if strings.HasPrefix(tool, prefix) && len(tool) > len(prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // decide answers PreToolUse hooks. A protected call parks the turn: the request is handed to
@@ -36,7 +43,9 @@ func (r *Runner) decide(ctx context.Context, p hooks.Payload) (hooks.Decision, e
 		input = map[string]any{}
 	}
 	deny := func(reason string) (hooks.Decision, error) {
-		return hooks.Decision{Behavior: hooks.Deny, Reason: reason}, nil
+		d := hooks.Decision{Behavior: hooks.Deny, Reason: reason}
+		r.noteDecision(p.ToolUseID, d)
+		return d, nil
 	}
 	r.mu.Lock()
 	if rp := r.replay; rp != nil && rp.name == p.ToolName && equalInput(rp.input, input) {
@@ -60,17 +69,33 @@ func (r *Runner) decide(ctx context.Context, p hooks.Payload) (hooks.Decision, e
 	r.pend = lp
 	r.mu.Unlock()
 	r.pendCh <- lp // capacity 1 and only one live request at a time
+	timer := time.NewTimer(r.holdTime())
+	defer timer.Stop()
 	select {
 	case d := <-lp.answer:
 		return d, nil
-	case <-ctx.Done():
-		r.mu.Lock()
-		if r.pend == lp {
-			r.pend = nil
+	case <-timer.C:
+		// Claude Code runs the tool when the hook times out, so answer a deny first. The pending
+		// record stays: the owner's answer is replayed as a prompt (decision 337).
+		if r.markReplay(lp) {
+			return deny(denyStillPending)
 		}
-		r.mu.Unlock()
+		return <-lp.answer, nil // an answer is on its way
+	case <-ctx.Done():
+		r.markReplay(lp)
 		return hooks.Decision{}, ctx.Err()
 	}
+}
+
+// markReplay flags lp as needing the replay path unless an answer already took it; false then.
+func (r *Runner) markReplay(lp *livePending) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.pend != lp {
+		return false
+	}
+	lp.replay = true
+	return true
 }
 
 // park turns a live request into the PendingTurn returned from Run or Resume. When the request
@@ -85,7 +110,7 @@ func (r *Runner) park(lp *livePending) (runtime.Outcome, bool) {
 	r.mu.Unlock()
 	req, err := rec.request()
 	if err == nil {
-		err = savePending(r.cfg.StateDir, &rec)
+		err = savePending(r.cfg.StateDir, r.cfg.MaxEventBytes, &rec)
 	}
 	if err != nil {
 		r.mu.Lock()
@@ -148,15 +173,30 @@ func (p *pendingTurn) Resume(ctx context.Context, response runtime.InputResponse
 	if d, ok := response.(*runtime.ApprovalDecision); ok && d.Approved { // the call may run now: a restart from here on must not replay it
 		rec := p.rec
 		rec.Resuming = true
-		if err := savePending(r.cfg.StateDir, &rec); err != nil {
+		if err := savePending(r.cfg.StateDir, r.cfg.MaxEventBytes, &rec); err != nil {
 			return runtime.Outcome{}, err
 		}
 	}
 	var out runtime.Outcome
 	var err error
+	handled := false
 	if p.live != nil {
-		out, err = p.resumeLive(ctx, sink, hooks.Decision{Behavior: hooks.Behavior(behavior), Reason: reason, UpdatedInput: updated})
-	} else {
+		out, handled, err = p.resumeLive(ctx, sink, hooks.Decision{Behavior: hooks.Behavior(behavior), Reason: reason, UpdatedInput: updated})
+	}
+	if !handled {
+		// The hook request is gone (restored record, hold ended, request dropped): type the answer.
+		if p.live != nil {
+			r.mu.Lock()
+			sess := r.sess
+			r.parked = nil
+			if r.pend == p.live {
+				r.pend = nil
+			}
+			r.mu.Unlock()
+			if err = r.settleStale(sess, sink, p.turnID); err != nil {
+				return runtime.Outcome{}, err
+			}
+		}
 		prompt, allowOnce := p.rec.replayPrompt(response)
 		var replay *replayAllow
 		if allowOnce {
@@ -172,22 +212,30 @@ func (p *pendingTurn) Resume(ctx context.Context, response runtime.InputResponse
 	return out, err
 }
 
-func (p *pendingTurn) resumeLive(ctx context.Context, sink runtime.EventSink, d hooks.Decision) (runtime.Outcome, error) {
+// resumeLive answers the open hook request; handled is false when the request already ended and
+// the answer must be replayed instead.
+func (p *pendingTurn) resumeLive(ctx context.Context, sink runtime.EventSink, d hooks.Decision) (out runtime.Outcome, handled bool, err error) {
 	r := p.r
-	r.setActive(true)
-	defer r.setActive(false)
 	r.mu.Lock()
+	if p.live.replay {
+		r.mu.Unlock()
+		return runtime.Outcome{}, false, nil
+	}
 	sess := r.sess
 	r.parked = nil
 	if r.pend == p.live {
 		r.pend = nil
 	}
 	r.mu.Unlock()
+	r.setActive(true)
+	defer r.setActive(false)
+	r.noteDecision(p.live.toolID, d)
 	p.live.answer <- d
 	if sess == nil {
-		return runtime.Outcome{}, ErrNoSession
+		return runtime.Outcome{}, true, ErrNoSession
 	}
-	return r.consume(ctx, sink, sess, p.turnID)
+	out, err = r.consume(ctx, sink, sess, p.turnID)
+	return out, true, err
 }
 
 // Cancel implements runtime.PendingTurn: the waiting call is denied, the turn interrupted and the
@@ -229,14 +277,14 @@ func (r *Runner) RestorePending() (taskID, contextID string, pending runtime.Pen
 		return p.rec.TaskID, p.rec.ContextID, p, nil
 	}
 	if p := r.restored; p != nil {
-		if rec, _ := loadPending(r.cfg.StateDir); rec != nil && rec.RequestID == p.rec.RequestID {
+		if rec, _ := loadPending(r.cfg.StateDir, r.cfg.MaxEventBytes); rec != nil && rec.RequestID == p.rec.RequestID {
 			r.mu.Unlock()
 			return p.rec.TaskID, p.rec.ContextID, p, nil
 		}
 		r.restored = nil
 	}
 	r.mu.Unlock()
-	rec, err := loadPending(r.cfg.StateDir)
+	rec, err := loadPending(r.cfg.StateDir, r.cfg.MaxEventBytes)
 	if err != nil || rec == nil {
 		return "", "", nil, err
 	}

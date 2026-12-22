@@ -36,6 +36,10 @@ const (
 	interruptWait  = 30 * time.Second
 	drainWait      = 5 * time.Second
 	deadGrace      = 2 * time.Second
+
+	defaultHookTimeout    = 24 * time.Hour
+	defaultApprovalMargin = 5 * time.Minute
+	minEventBytes         = 64 << 10
 )
 
 // RunnerConfig describes the Runner; the adapter fills it from the kagent config.
@@ -57,6 +61,16 @@ type RunnerConfig struct {
 	// ProtectedMCP names the MCP servers whose tools need the owner's approval.
 	ProtectedMCP []string
 	Timings      session.Timings
+	// HookTimeout is the PreToolUse hook timeout written to the settings (default 24h). The
+	// hold on an approval ends ApprovalMargin before it, because Claude Code runs the tool when an
+	// http hook times out.
+	HookTimeout    time.Duration
+	ApprovalMargin time.Duration
+	// MaxEventBytes bounds a hook request body and the pending record (kagent max_event_bytes).
+	MaxEventBytes int
+	// InterruptGrace is how long an interrupted claude gets before it is killed (kagent
+	// interrupt_grace_millis).
+	InterruptGrace time.Duration
 }
 
 // Runner drives one interactive Claude Code session for the Actor's turns. It implements
@@ -87,6 +101,7 @@ type Runner struct {
 	lastAt    time.Time
 	textSeen  bool
 	toolNames map[string]string
+	declined  map[string]bool // tool ids the decider denied: their results are declined
 	closeOnce sync.Once
 }
 
@@ -100,6 +115,7 @@ type livePending struct {
 	toolID, name string
 	input        map[string]any
 	answer       chan hooks.Decision
+	replay       bool // the hook request ended unanswered: the answer is replayed as a prompt
 }
 
 // replayAllow lets exactly one call through without asking, after a restored approval.
@@ -120,6 +136,19 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	if cfg.Timings.TurnMax == 0 {
 		cfg.Timings.TurnMax = pendingTurnMax
 	}
+	if cfg.HookTimeout <= 0 {
+		cfg.HookTimeout = defaultHookTimeout
+	}
+	if cfg.ApprovalMargin <= 0 {
+		cfg.ApprovalMargin = defaultApprovalMargin
+	}
+	if cfg.MaxEventBytes <= 0 {
+		cfg.MaxEventBytes = hooks.MaxBodyBytes
+	}
+	cfg.MaxEventBytes = max(cfg.MaxEventBytes, minEventBytes)
+	if cfg.Timings.KillGrace == 0 && cfg.InterruptGrace > 0 {
+		cfg.Timings.KillGrace = max(cfg.InterruptGrace, time.Second)
+	}
 	for _, dir := range []string{cfg.Workdir, cfg.ConfigDir, cfg.StateDir, filepath.Dir(cfg.SettingsPath)} {
 		if err := ensurePrivateDir(dir); err != nil {
 			return nil, err
@@ -132,17 +161,18 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	if err != nil {
 		return nil, fmt.Errorf("start hook server: %w", err)
 	}
-	if err := settings.Write(cfg.SettingsPath, srv); err != nil {
+	if err := settings.WriteTimeout(cfg.SettingsPath, srv, int((cfg.HookTimeout+time.Second-1)/time.Second)); err != nil {
 		srv.Close()
 		return nil, fmt.Errorf("write Claude settings: %w", err)
 	}
 	r := &Runner{
 		cfg: cfg, hooks: srv, redactor: redact.FromEnv(cfg.Env), protected: map[string]bool{},
-		evWake: make(chan struct{}, 1), pendCh: make(chan *livePending, 1), toolNames: map[string]string{},
+		evWake: make(chan struct{}, 1), pendCh: make(chan *livePending, 1), toolNames: map[string]string{}, declined: map[string]bool{},
 	}
 	for _, name := range cfg.ProtectedMCP {
 		r.protected[name] = true
 	}
+	srv.SetMaxBody(int64(cfg.MaxEventBytes))
 	srv.SetDecider(r.decide)
 	return r, nil
 }
@@ -267,8 +297,7 @@ func (r *Runner) drive(ctx context.Context, sink runtime.EventSink, sessionID, p
 	}
 	if booted {
 		if err := sink.SessionStarted(runtime.SessionStarted{ContinuationID: id}); err != nil {
-			r.abortTurn(sess, sink, "")
-			return runtime.Outcome{}, err
+			return runtime.Outcome{}, errors.Join(err, r.abortTurn(sess, sink, ""))
 		}
 	}
 	r.mu.Lock()
@@ -317,8 +346,7 @@ func (r *Runner) consume(ctx context.Context, sink runtime.EventSink, sess *sess
 			}
 			out, done, err := r.handle(sink, ev, turnID)
 			if err != nil {
-				r.abortTurn(sess, sink, turnID)
-				return runtime.Outcome{}, err
+				return runtime.Outcome{}, errors.Join(err, r.abortTurn(sess, sink, turnID))
 			}
 			if done {
 				return out, nil
@@ -361,9 +389,14 @@ func (r *Runner) handle(sink runtime.EventSink, ev session.Event, turnID string)
 		return runtime.Outcome{}, false, sink.ToolCall(call)
 	case session.EventToolResult:
 		r.mu.Lock()
-		name := r.toolNames[ev.ToolID]
+		name, declined := r.toolNames[ev.ToolID], r.declined[ev.ToolID]
+		delete(r.declined, ev.ToolID)
 		r.mu.Unlock()
-		return runtime.Outcome{}, false, sink.ToolResult(runtime.ToolResult{ID: ev.ToolID, Name: name, Result: ev.Text, IsError: ev.IsError})
+		res := runtime.ToolResult{ID: ev.ToolID, Name: name, Result: ev.Text, IsError: ev.IsError}
+		if declined {
+			res.Status = runtime.ToolDeclined
+		}
+		return runtime.Outcome{}, false, sink.ToolResult(res)
 	case session.EventUsage:
 		sink.ModelCall(r.modelCall(ev))
 	case session.EventTurnCompleted:
@@ -456,7 +489,7 @@ func (r *Runner) abortTurn(sess *session.Session, sink runtime.ModelCallSink, tu
 	case <-r.pendCh:
 	default:
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), interruptWait)
+	ctx, cancel := context.WithTimeout(context.Background(), max(interruptWait, r.cfg.InterruptGrace))
 	defer cancel()
 	err := sess.Interrupt(ctx)
 	if errors.Is(err, session.ErrNoTurn) {
@@ -504,7 +537,7 @@ func (r *Runner) Deliver(text string, lane session.Lane) (session.Delivery, erro
 	pending, sess := r.pend != nil || r.parked != nil, r.sess
 	r.mu.Unlock()
 	if !pending {
-		if rec, _ := loadPending(r.cfg.StateDir); rec != nil {
+		if rec, _ := loadPending(r.cfg.StateDir, r.cfg.MaxEventBytes); rec != nil {
 			pending = true
 		}
 	}
@@ -525,8 +558,60 @@ func (r *Runner) answerLive(d hooks.Decision) {
 	r.pend = nil
 	r.mu.Unlock()
 	if lp != nil {
+		r.noteDecision(lp.toolID, d)
 		lp.answer <- d
 	}
+}
+
+// noteDecision remembers that the decider denied the call toolID, so its result is reported as
+// declined (the call never ran).
+func (r *Runner) noteDecision(toolID string, d hooks.Decision) {
+	if d.Behavior != hooks.Deny || toolID == "" {
+		return
+	}
+	r.mu.Lock()
+	r.declined[toolID] = true
+	r.mu.Unlock()
+}
+
+// holdTime is how long a protected call is held open: safely below the hook timeout, because
+// Claude Code runs the tool when an http hook times out.
+func (r *Runner) holdTime() time.Duration {
+	hold := r.cfg.HookTimeout - r.cfg.ApprovalMargin
+	if hold <= 0 {
+		hold = r.cfg.HookTimeout / 2
+	}
+	return hold
+}
+
+// settleStale reports what a denied turn left queued and stops it when it still runs, before a
+// replay prompt is typed.
+func (r *Runner) settleStale(sess *session.Session, sink runtime.EventSink, turnID string) error {
+	for {
+		ev, ok := r.pop()
+		if !ok {
+			break
+		}
+		if ev.Type == session.EventSessionDead {
+			continue
+		}
+		_, done, err := r.handle(sink, ev, turnID)
+		if err != nil {
+			return err
+		}
+		if done {
+			return nil
+		}
+	}
+	if sess == nil {
+		return nil
+	}
+	select {
+	case <-sess.Done():
+		return nil
+	default:
+	}
+	return r.abortTurn(sess, sink, turnID)
 }
 
 func logRestore(rec *pendingRecord) {
