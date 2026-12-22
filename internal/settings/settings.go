@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/szymonrychu/kagent-claude-code/internal/hooks"
 )
@@ -17,7 +18,17 @@ const (
 	PreToolUseTimeoutSeconds = 86400
 	// HookTimeoutSeconds is the timeout of every other hook.
 	HookTimeoutSeconds = 30
+	// ManagedDir holds managed-settings.json inside the image; Claude may not edit it.
+	ManagedDir = "/etc/claude-code"
 )
+
+// pinnedEnv is switched off in every settings file: no Code Mode, no agent view.
+func pinnedEnv() map[string]string {
+	return map[string]string{
+		"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "0",
+		"CLAUDE_CODE_DISABLE_AGENT_VIEW":     "1",
+	}
+}
 
 // HookTarget is where the hooks point; *hooks.Server implements it.
 type HookTarget interface {
@@ -27,6 +38,8 @@ type HookTarget interface {
 
 // Render returns the --settings JSON.
 func Render(t HookTarget) ([]byte, error) {
+	env := pinnedEnv()
+	env["CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY"] = "1"
 	events := map[string]any{}
 	for _, event := range hooks.Events {
 		timeout := HookTimeoutSeconds
@@ -48,7 +61,22 @@ func Render(t HookTarget) ([]byte, error) {
 		"permissions":                       map[string]any{"defaultMode": "bypassPermissions"},
 		"skipDangerousModePermissionPrompt": true,
 		"feedbackSurveyRate":                0,
-		"env":                               map[string]string{"CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY": "1"},
+		"disableAgentView":                  true,
+		"env":                               env,
+	}
+	return json.MarshalIndent(doc, "", "  ")
+}
+
+// RenderManaged returns the managed-settings JSON the image installs at ManagedDir/managed-settings.json:
+// the deny rules for denied tools (for example RemoteTrigger, WebFetch, WebSearch), the agent view
+// and Code Mode switched off, and a deny on editing or writing the managed settings dir.
+func RenderManaged(deny []string) ([]byte, error) {
+	rules := append([]string(nil), deny...)
+	rules = append(rules, "Edit(/"+ManagedDir+"/**)", "Write(/"+ManagedDir+"/**)") // "//" is an absolute path
+	doc := map[string]any{
+		"permissions":      map[string]any{"deny": rules},
+		"disableAgentView": true,
+		"env":              pinnedEnv(),
 	}
 	return json.MarshalIndent(doc, "", "  ")
 }
@@ -63,8 +91,9 @@ func Write(path string, t HookTarget) error {
 }
 
 // SeedClaudeJSON merges the boot-dialog answers into <configDir>/.claude.json, keeping every key
-// it does not own.
-func SeedClaudeJSON(configDir, workdir string) error {
+// it does not own. A non-empty apiKey has its last 20 characters approved, so Claude does not ask
+// whether to use it.
+func SeedClaudeJSON(configDir, workdir, apiKey string) error {
 	if err := os.MkdirAll(configDir, 0o700); err != nil {
 		return err
 	}
@@ -101,6 +130,22 @@ func SeedClaudeJSON(configDir, workdir string) error {
 		projects[key] = entry
 	}
 	doc["projects"] = projects
+	if apiKey != "" {
+		responses, ok := doc["customApiKeyResponses"].(map[string]any)
+		if !ok {
+			responses = map[string]any{}
+		}
+		approved, _ := responses["approved"].([]any)
+		if _, ok := responses["rejected"].([]any); !ok {
+			responses["rejected"] = []any{}
+		}
+		suffix := apiKey[max(0, len(apiKey)-20):]
+		if !slices.Contains(approved, any(suffix)) {
+			approved = append(approved, suffix)
+		}
+		responses["approved"] = approved
+		doc["customApiKeyResponses"] = responses
+	}
 	raw, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		return err

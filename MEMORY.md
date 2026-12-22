@@ -22,8 +22,10 @@
   (ccw used `ccw turn`); a Stop whose session id or last seen turn marker names something else is
   ignored, which is how a stale Stop of the previous turn is told apart.
 - 2026-12-22 Only two message lanes (regular = Enter, queued by Claude to the next tool boundary;
-  interrupt = Ctrl+Enter CSI-u `ESC[13;5u`, send now). A message not seen in the transcript when
-  its turn ends is reported dropped (`not_delivered`), never retyped as a new turn.
+  interrupt = Ctrl+Enter CSI-u `ESC[13;5u`, send now). A message still unread when its turn ends is kept
+  (never retyped): Claude runs it as a turn of its own (message_delivered with NewTurn, then
+  turn_started); one still unread when a later turn ends is dropped (`not_delivered`).
 - 2026-12-22 `go test -race` needs cgo and gcc, which the dev sandbox lacks (mise sets
   CGO_ENABLED=0); the PTY tests were not run with the race detector locally. `go mod tidy` could
   not finish offline, so go.mod was edited by hand (creack/pty, x/sys direct); run tidy in CI.
+- 2026-12-22 The hooks Decider (PreToolUse allow/deny/ask, long timeout) is the seam PR 2's approvals plug into.

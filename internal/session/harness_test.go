@@ -121,7 +121,7 @@ func newHarness(t *testing.T, scenarioJSON string, mutate ...func(*Config)) *har
 	}
 	t.Cleanup(srv.Close)
 	h.srv = srv
-	if err := settings.SeedClaudeJSON(h.configDir, workdir); err != nil {
+	if err := settings.SeedClaudeJSON(h.configDir, workdir, ""); err != nil {
 		t.Fatal(err)
 	}
 	settingsPath := filepath.Join(dir, "settings.json")
@@ -265,4 +265,11 @@ func countInputs(inputs []string, want string) int {
 		}
 	}
 	return n
+}
+
+// dialogOpen reports whether the session saw a dialog on screen.
+func (h *harness) dialogOpen() bool {
+	h.sess.mu.Lock()
+	defer h.sess.mu.Unlock()
+	return h.sess.dialogOpen
 }

@@ -24,9 +24,12 @@ const (
 	EventTurnFailed EventType = "turn_failed"
 	// EventTurnInterrupted: the turn was interrupted.
 	EventTurnInterrupted EventType = "turn_interrupted"
-	// EventMessageDelivered: a message typed into a running turn reached the transcript.
+	// EventMessageDelivered: a message typed into a running turn reached the transcript. When Claude
+	// ran it as a turn of its own after the turn ended, NewTurn is set and TurnID is that new turn
+	// (EventTurnStarted follows).
 	EventMessageDelivered EventType = "message_delivered"
-	// EventMessageDropped: a message was not delivered (Reason: not_delivered, claude_exited).
+	// EventMessageDropped: a message was not delivered (Reason: not_delivered, claude_exited,
+	// session_stopped).
 	EventMessageDropped EventType = "message_dropped"
 	// EventAssistantText, EventToolCall, EventToolResult and EventUsage come from the
 	// transcript while a turn runs.
@@ -50,6 +53,7 @@ type Event struct {
 	Input           any
 	IsError         bool
 	Model           string
+	NewTurn         bool // message_delivered: the message ran as a turn of its own (TurnID is that turn)
 	Usage           transcript.TokenUsage
 }
 

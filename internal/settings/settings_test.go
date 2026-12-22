@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -45,8 +46,47 @@ func TestRenderHooksPermissionsAndEnv(t *testing.T) {
 	if doc["skipDangerousModePermissionPrompt"] != true || doc["feedbackSurveyRate"] != 0.0 {
 		t.Errorf("flags = %v", doc)
 	}
-	if doc["env"].(map[string]any)["CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY"] != "1" {
-		t.Errorf("env = %v", doc["env"])
+	env := doc["env"].(map[string]any)
+	if env["CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY"] != "1" || env["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"] != "0" ||
+		env["CLAUDE_CODE_DISABLE_AGENT_VIEW"] != "1" || doc["disableAgentView"] != true {
+		t.Errorf("env = %v, disableAgentView = %v", doc["env"], doc["disableAgentView"])
+	}
+}
+
+func TestRenderManaged(t *testing.T) {
+	raw, err := RenderManaged([]string{"RemoteTrigger", "WebFetch", "WebSearch"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	var deny []string
+	for _, d := range doc["permissions"].(map[string]any)["deny"].([]any) {
+		deny = append(deny, d.(string))
+	}
+	want := []string{"RemoteTrigger", "WebFetch", "WebSearch", "Edit(//etc/claude-code/**)", "Write(//etc/claude-code/**)"}
+	if !reflect.DeepEqual(deny, want) {
+		t.Errorf("deny = %v, want %v", deny, want)
+	}
+	env := doc["env"].(map[string]any)
+	if doc["disableAgentView"] != true || env["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"] != "0" || env["CLAUDE_CODE_DISABLE_AGENT_VIEW"] != "1" {
+		t.Errorf("doc = %v", doc)
+	}
+}
+
+func TestRenderManagedWithoutDenyListStillProtectsItsDir(t *testing.T) {
+	raw, err := RenderManaged(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(doc["permissions"].(map[string]any)["deny"].([]any)); n != 2 {
+		t.Errorf("deny = %v", doc["permissions"])
 	}
 }
 
@@ -76,12 +116,15 @@ func readJSON(t *testing.T, path string) map[string]any {
 
 func TestSeedClaudeJSONCreatesFile(t *testing.T) {
 	cfg, work := t.TempDir(), t.TempDir()
-	if err := SeedClaudeJSON(cfg, work); err != nil {
+	if err := SeedClaudeJSON(cfg, work, ""); err != nil {
 		t.Fatal(err)
 	}
 	doc := readJSON(t, filepath.Join(cfg, ".claude.json"))
 	if doc["hasCompletedOnboarding"] != true || doc["autoUpdates"] != false || doc["bypassPermissionsModeAccepted"] != true {
 		t.Fatalf("doc = %v", doc)
+	}
+	if _, ok := doc["customApiKeyResponses"]; ok {
+		t.Fatalf("no API key, no customApiKeyResponses: %v", doc)
 	}
 	real, _ := filepath.EvalSymlinks(work)
 	for _, key := range []string{work, real} {
@@ -98,7 +141,7 @@ func TestSeedClaudeJSONKeepsUnknownKeys(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(cfg, ".claude.json"), []byte(existing), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := SeedClaudeJSON(cfg, work); err != nil {
+	if err := SeedClaudeJSON(cfg, work, ""); err != nil {
 		t.Fatal(err)
 	}
 	doc := readJSON(t, filepath.Join(cfg, ".claude.json"))
@@ -115,12 +158,45 @@ func TestSeedClaudeJSONKeepsUnknownKeys(t *testing.T) {
 	}
 }
 
+func TestSeedClaudeJSONApprovesTheAPIKeySuffix(t *testing.T) {
+	cfg, work := t.TempDir(), t.TempDir()
+	existing := `{"customApiKeyResponses":{"approved":["old"]}}`
+	if err := os.WriteFile(filepath.Join(cfg, ".claude.json"), []byte(existing), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	key := "sk-ant-api03-0123456789abcdefghijklmnop"
+	for i := 0; i < 2; i++ { // twice: the suffix is not added again
+		if err := SeedClaudeJSON(cfg, work, key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resp := readJSON(t, filepath.Join(cfg, ".claude.json"))["customApiKeyResponses"].(map[string]any)
+	approved := resp["approved"].([]any)
+	if len(approved) != 2 || approved[0] != "old" || approved[1] != key[len(key)-20:] {
+		t.Errorf("approved = %v", approved)
+	}
+	if rejected, ok := resp["rejected"].([]any); !ok || len(rejected) != 0 {
+		t.Errorf("rejected = %v", resp["rejected"])
+	}
+}
+
+func TestSeedClaudeJSONShortAPIKeyIsApprovedWhole(t *testing.T) {
+	cfg := t.TempDir()
+	if err := SeedClaudeJSON(cfg, t.TempDir(), "short"); err != nil {
+		t.Fatal(err)
+	}
+	resp := readJSON(t, filepath.Join(cfg, ".claude.json"))["customApiKeyResponses"].(map[string]any)
+	if got := resp["approved"].([]any); len(got) != 1 || got[0] != "short" {
+		t.Errorf("approved = %v", got)
+	}
+}
+
 func TestSeedClaudeJSONRejectsCorruptFile(t *testing.T) {
 	cfg := t.TempDir()
 	if err := os.WriteFile(filepath.Join(cfg, ".claude.json"), []byte("[1]"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := SeedClaudeJSON(cfg, t.TempDir()); err == nil {
+	if err := SeedClaudeJSON(cfg, t.TempDir(), ""); err == nil {
 		t.Fatal("expected an error for a non-object file")
 	}
 }

@@ -144,7 +144,8 @@ func hookSeen(h *harness, name string) bool {
 }
 
 func TestInterruptSendsOneEscAndEndsTurn(t *testing.T) {
-	h := newHarness(t, scenario("", turnOf("long", false, 0, `{"sleep": 30}`)))
+	h := newHarness(t, scenario("", turnOf("long", false, 0, `{"sleep": 30}`)),
+		func(c *Config) { c.Timings.InterruptSettle = 5 * time.Second })
 	h.start()
 	id := h.submit("run long")
 	h.wait("turn started", ofType(EventTurnStarted))

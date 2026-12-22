@@ -115,5 +115,5 @@ PTY (never `claude -p`), ported from claude-code-wrapper. They are not wired int
 | `internal/redact` | secret masking for final text, screen tails, transcript text and tool payloads |
 | `internal/testing/fakeclaude` | scripted fake claude TUI used by the tests (built by `internal/testing/fakebin`) |
 
-Tests run against the fake claude and need a Linux PTY; `go test ./internal/...` takes about a
-minute.
+Tests run against the fake claude and need a Linux PTY; `mise run test` takes about a minute and
+`mise run test:race` runs them with the race detector (needs cgo and gcc).

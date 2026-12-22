@@ -284,12 +284,20 @@ func (p *Process) Escape(guard func() bool) (bool, error) {
 	return true, nil
 }
 
+// signalGroup signals the child's process group unless the child was reaped: its pid (and so the
+// group id) may be reused by then.
 func (p *Process) signalGroup(sig syscall.Signal) {
+	select {
+	case <-p.done:
+		return
+	default:
+	}
 	_ = syscall.Kill(-p.Pid(), sig)
 }
 
 // Close stops the child: SIGTERM to its process group, closes the master, then SIGKILL to the
-// group once the leader exited or grace ran out. It returns once the child is reaped.
+// group once grace ran out (neither when the child is already reaped). It returns once the child
+// is reaped.
 // Idempotent and safe to call concurrently.
 func (p *Process) Close(grace time.Duration) {
 	p.closeSet.Do(func() {

@@ -62,11 +62,12 @@ func TestDialogRefusesDelivery(t *testing.T) {
 	h.start()
 	h.submit("ask me first")
 	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) && !strings.Contains(strings.ToLower(h.sess.Tail(600)), "doyouwanttoproceed") &&
-		!strings.Contains(h.sess.Tail(600), "Do you want to proceed?") {
+	for !h.dialogOpen() {
+		if time.Now().After(deadline) {
+			t.Fatalf("the dialog never opened; screen: %s", h.sess.Tail(300))
+		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	time.Sleep(50 * time.Millisecond)
 	if _, err := h.sess.Deliver("sneak in", LaneRegular); !errors.Is(err, ErrDialogOpen) {
 		t.Fatalf("err = %v", err)
 	}
@@ -86,19 +87,55 @@ func TestDialogRefusesDelivery(t *testing.T) {
 	h.waitState(StateReady)
 }
 
-func TestUndeliveredMessageIsDroppedWhenTurnEnds(t *testing.T) {
+func TestMessageLeftAtTurnEndRunsAsANewTurn(t *testing.T) {
 	h := newHarness(t, scenario("", turnOf("quiet", false, 0, `{"sleep": 0.5}`, `{"text": "the end"}`)))
 	h.start()
 	turnID := h.submit("a quiet one")
 	h.wait("turn started", ofType(EventTurnStarted))
-	d, err := h.sess.Deliver("will not make it", LaneRegular)
+	d, err := h.sess.Deliver("runs next", LaneRegular)
 	if err != nil {
 		t.Fatal(err)
 	}
+	delivered := h.wait("delivered", ofType(EventMessageDelivered))
+	if delivered.MessageID != d.MessageID || !delivered.NewTurn || delivered.TurnID == turnID || delivered.TurnID == "" {
+		t.Fatalf("delivered %+v, first turn %s", delivered, turnID)
+	}
+	second := h.wait("second turn", func(e Event) bool { return e.Type == EventTurnStarted && e.TurnID == delivered.TurnID })
+	if second.Text != "runs next" {
+		t.Fatalf("started %+v", second)
+	}
+	done := h.wait("second completed", func(e Event) bool { return e.Type == EventTurnCompleted && e.TurnID == delivered.TurnID })
+	if !strings.HasPrefix(done.Text, "echo: runs next") {
+		t.Fatalf("done %+v", done)
+	}
+	first := h.wait("first completed", func(e Event) bool { return e.Type == EventTurnCompleted && e.TurnID == turnID })
+	if first.Text != "the end" || h.events.count(EventMessageDropped) != 0 {
+		t.Fatalf("first %+v, events %v", first, h.events.types())
+	}
+	h.waitState(StateReady)
+}
+
+func TestMessageOfAnEarlierTurnIsDroppedWhenALaterTurnEnds(t *testing.T) {
+	h := newHarness(t, scenario("", turnOf("slow", false, 0, `{"sleep": 30}`)))
+	h.start()
+	turnID := h.submit("slow one")
+	h.wait("turn started", ofType(EventTurnStarted))
+	d, err := h.sess.Deliver("lost with the interrupt", LaneRegular)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.sess.Interrupt(context.Background()); err != nil { // the fake discards its queue
+		t.Fatal(err)
+	}
+	h.wait("interrupted", ofType(EventTurnInterrupted))
+	if h.events.count(EventMessageDropped) != 0 {
+		t.Fatal("the ended turn's message is kept until a later turn ends")
+	}
+	h.submit("another")
+	h.wait("completed", ofType(EventTurnCompleted))
 	dropped := h.wait("dropped", ofType(EventMessageDropped))
-	done := h.wait("completed", ofType(EventTurnCompleted))
-	if dropped.MessageID != d.MessageID || dropped.Reason != "not_delivered" || dropped.TurnID != turnID || done.Text != "the end" {
-		t.Fatalf("dropped %+v done %+v", dropped, done)
+	if dropped.MessageID != d.MessageID || dropped.Reason != "not_delivered" || dropped.TurnID != turnID {
+		t.Fatalf("dropped %+v", dropped)
 	}
 	if h.events.count(EventMessageDelivered) != 0 {
 		t.Fatal("not delivered")
@@ -130,4 +167,23 @@ func TestDeliverRejectsSlashCommandsBadLanesAndUnstartedSessions(t *testing.T) {
 	if _, err := h.sess.Deliver("hello", Lane("idle")); !errors.Is(err, ErrBadLane) {
 		t.Fatalf("lane: %v", err)
 	}
+}
+
+func TestDialogPatternTypedInThePromptIsNotADialog(t *testing.T) {
+	h := newHarness(t, scenario("", turnOf("quote", false, 0, `{"sleep": 0.8}`, `{"text": "done"}`)))
+	h.start()
+	h.submit("quote: Do you want to proceed?")
+	h.wait("turn started", ofType(EventTurnStarted))
+	deadline := time.Now().Add(10 * time.Second)
+	for !strings.Contains(h.sess.Tail(600), "Doyouwantto") && !strings.Contains(h.sess.Tail(600), "Do you want to") {
+		if time.Now().After(deadline) {
+			t.Fatalf("the prompt was never echoed; screen: %s", h.sess.Tail(300))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if h.dialogOpen() {
+		t.Fatal("an echoed prompt must not open a dialog")
+	}
+	h.wait("completed", ofType(EventTurnCompleted))
 }

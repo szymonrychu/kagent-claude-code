@@ -25,8 +25,8 @@
 // A tool step with "permission" draws the permission prompt after PreToolUse allows and waits for
 // CR or 1 (run the tool) or ESC (interrupt). Text typed while busy is queued and written to the
 // transcript as a queued_command attachment at the next tool boundary; Ctrl+Enter (send now)
-// delivers it at once, also in the middle of a sleep. Text still queued when the turn ends is
-// discarded.
+// delivers it at once, also in the middle of a sleep. Text still queued when the turn ends runs as
+// a turn of its own, as real Claude does (an interrupt discards the queue).
 package main
 
 import (
@@ -519,7 +519,15 @@ func (f *fake) nap(d time.Duration, esc *escState) bool {
 	}
 }
 
+// runTurn runs prompt, then each text still queued when a turn ends as a turn of its own.
 func (f *fake) runTurn(prompt string) {
+	for prompt != "" {
+		prompt = f.runOne(prompt)
+	}
+}
+
+// runOne runs one turn and returns the next queued text ("" when none; the fake is idle then).
+func (f *fake) runOne(prompt string) string {
 	spec := f.pick(prompt)
 	f.log(map[string]any{"event": "turn", "prompt": prompt})
 	esc := &escState{ignore: spec.IgnoreEsc}
@@ -562,17 +570,21 @@ steps:
 			}
 		}
 	}
-	f.stateMu.Lock()
-	f.queue = nil
-	f.stateMu.Unlock()
 	if !interrupted && !spec.NoStop {
 		f.hook("Stop", map[string]any{"last_assistant_message": last, "stop_hook_active": false})
 		f.write(map[string]any{"type": "system", "subtype": "stop_hook_summary", "hookCount": 1})
 	}
 	f.emit("\r\n" + footerText + "\r\n")
 	f.stateMu.Lock()
-	f.busy = false
-	f.stateMu.Unlock()
+	defer f.stateMu.Unlock()
+	if interrupted || len(f.queue) == 0 {
+		f.queue = nil
+		f.busy = false
+		return ""
+	}
+	next := f.queue[0].text
+	f.queue = f.queue[1:]
+	return next
 }
 
 // tool runs one tool step; true when an ESC interrupted the turn.
