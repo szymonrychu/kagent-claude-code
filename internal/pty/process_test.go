@@ -2,8 +2,12 @@ package pty
 
 import (
 	"bytes"
+	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -212,4 +216,37 @@ func TestCloseTerminatesWholeGroup(t *testing.T) {
 		b, err := os.ReadFile("/proc/" + m[1] + "/stat")
 		return err != nil || strings.Contains(string(b), ") Z")
 	})
+}
+
+// gone reports whether pid no longer runs (missing or a zombie awaiting its reaper).
+func gone(pid int) bool {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return true
+	}
+	i := bytes.LastIndexByte(b, ')')
+	return i >= 0 && i+2 < len(b) && b[i+2] == 'Z'
+}
+
+func TestLeftoverGroupMembersAreKilledWhenLeaderExits(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("needs waitid")
+	}
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	p, _ := sh(t, "sleep 300 & echo $! > "+pidFile+"; exit 0", Options{})
+	select {
+	case <-p.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("leader did not exit")
+	}
+	var pid int
+	waitFor(t, "child pid file", func() bool {
+		b, err := os.ReadFile(pidFile)
+		if err != nil {
+			return false
+		}
+		pid, err = strconv.Atoi(strings.TrimSpace(string(b)))
+		return err == nil
+	})
+	waitFor(t, "child killed", func() bool { return gone(pid) })
 }

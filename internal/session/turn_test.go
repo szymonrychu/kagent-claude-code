@@ -114,10 +114,7 @@ func TestStaleStopIsIgnored(t *testing.T) {
 	id := h.submit("hold on")
 	h.wait("turn started", ofType(EventTurnStarted))
 	// Wait for the fake's own UserPromptSubmit so the marker is known.
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) && !hookSeen(h, "UserPromptSubmit") {
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitHookSeen(t, h, "UserPromptSubmit")
 
 	hookPost(t, h, hooks.Stop, map[string]any{"session_id": "some-other-session", "last_assistant_message": "wrong"})
 	hookPost(t, h, hooks.UserPromptSubmit, map[string]any{"session_id": h.cfg.SessionID, "prompt": "x\n\n<!-- kagent turn: turn-previous -->"})
@@ -132,6 +129,19 @@ func TestStaleStopIsIgnored(t *testing.T) {
 	if done.Text != "the end" || done.TurnID != id {
 		t.Fatalf("completed = %+v", done)
 	}
+}
+
+// waitHookSeen waits (5s) until the fake claude called the named hook.
+func waitHookSeen(t *testing.T, h *harness, name string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if hookSeen(h, name) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("hook %s not seen", name)
 }
 
 func hookSeen(h *harness, name string) bool {
@@ -149,7 +159,7 @@ func TestInterruptSendsOneEscAndEndsTurn(t *testing.T) {
 	h.start()
 	id := h.submit("run long")
 	h.wait("turn started", ofType(EventTurnStarted))
-	time.Sleep(150 * time.Millisecond)
+	waitHookSeen(t, h, "UserPromptSubmit")
 	if err := h.sess.Interrupt(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -170,7 +180,7 @@ func TestInterruptSendsSecondEscWithoutTranscriptLine(t *testing.T) {
 	h.start()
 	h.submit("stubborn one")
 	h.wait("turn started", ofType(EventTurnStarted))
-	time.Sleep(150 * time.Millisecond)
+	waitHookSeen(t, h, "UserPromptSubmit")
 	if err := h.sess.Interrupt(context.Background()); err != nil {
 		t.Fatal(err)
 	}

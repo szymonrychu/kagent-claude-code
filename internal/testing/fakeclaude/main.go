@@ -15,7 +15,7 @@
 //
 //	{"boot": {"dialogs": ["bypass","trust","auto"], "min_seconds": 0.3, "no_footer": false,
 //	          "hang": false, "no_session_start": false},
-//	 "turns": [{"match": "regex", "no_stop": false, "ignore_esc": 0, "steps": [...]}]}
+//	 "turns": [{"match": "regex", "no_stop": false, "ignore_esc": 0, "drop_queue": false, "steps": [...]}]}
 //
 // Steps (first turn whose regex matches the prompt runs; default: reply "echo: <prompt>"):
 //
@@ -26,7 +26,7 @@
 // CR or 1 (run the tool) or ESC (interrupt). Text typed while busy is queued and written to the
 // transcript as a queued_command attachment at the next tool boundary; Ctrl+Enter (send now)
 // delivers it at once, also in the middle of a sleep. Text still queued when the turn ends runs as
-// a turn of its own, as real Claude does (an interrupt discards the queue).
+// a turn of its own, also after an interrupt.
 package main
 
 import (
@@ -71,6 +71,8 @@ type turnSpec struct {
 	Steps     []step `json:"steps"`
 	NoStop    bool   `json:"no_stop"`
 	IgnoreEsc int    `json:"ignore_esc"`
+	// DropQueue discards the text still queued when the turn ends instead of running it.
+	DropQueue bool `json:"drop_queue"`
 }
 
 type scenario struct {
@@ -577,8 +579,10 @@ steps:
 	f.emit("\r\n" + footerText + "\r\n")
 	f.stateMu.Lock()
 	defer f.stateMu.Unlock()
-	if interrupted || len(f.queue) == 0 {
+	if spec.DropQueue {
 		f.queue = nil
+	}
+	if len(f.queue) == 0 {
 		f.busy = false
 		return ""
 	}

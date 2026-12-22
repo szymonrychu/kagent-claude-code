@@ -93,6 +93,8 @@ type pendingInterrupt struct {
 	seen     chan struct{} // closed when the transcript shows the interrupt line
 	finished chan struct{}
 	seenOnce sync.Once
+	how      outcome // how the turn ends
+	reason   string
 }
 
 // Session is one Claude Code process and its conversation. Create with New, then Start.
@@ -123,6 +125,7 @@ type Session struct {
 
 	done     chan struct{}
 	doneOnce sync.Once
+	tailOnce sync.Once
 	tailStop chan struct{}
 }
 
@@ -283,6 +286,14 @@ func (s *Session) die(reason string) {
 	s.emit(Event{Type: EventSessionDead, Reason: reason})
 	s.mu.Unlock()
 	s.finish()
+	s.release()
+}
+
+// release stops the tailer and, once the queued events are delivered, the dispatcher. Safe to
+// call more than once (die, Stop).
+func (s *Session) release() {
+	s.tailOnce.Do(func() { close(s.tailStop) })
+	s.disp.close()
 }
 
 func (s *Session) finish() { s.doneOnce.Do(func() { close(s.done) }) }
@@ -453,7 +464,8 @@ func (s *Session) onExit(gen int, code int) {
 		s.emit(Event{Type: EventSessionDead, Reason: "claude_exited"})
 		s.mu.Unlock()
 		s.finish()
-		proc.Close(time.Second) // leftover members of the process group
+		s.release()
+		go proc.Close(time.Second) // leftover members of the process group
 		return
 	}
 	s.restarts++
@@ -601,6 +613,8 @@ func (s *Session) onInterruptLineLocked() {
 		return
 	}
 	if p := s.pending; p != nil && p.turn == t {
+		// End the turn now: what claude runs next (a queued message) must not be read into it.
+		s.endTurnLocked(t, p.how, "", p.reason)
 		p.seenOnce.Do(func() { close(p.seen) })
 		return
 	}
@@ -815,7 +829,7 @@ func (s *Session) interrupt(ctx context.Context, t *turn, how outcome, reason st
 		}
 		return nil
 	}
-	p := &pendingInterrupt{turn: t, seen: make(chan struct{}), finished: make(chan struct{})}
+	p := &pendingInterrupt{turn: t, seen: make(chan struct{}), finished: make(chan struct{}), how: how, reason: reason}
 	s.pending = p
 	proc := s.proc
 	s.mu.Unlock()
@@ -856,7 +870,7 @@ func (s *Session) Stop() {
 	s.dropMessagesLocked("session_stopped")
 	proc := s.proc
 	s.mu.Unlock()
-	close(s.tailStop)
+	s.tailOnce.Do(func() { close(s.tailStop) })
 	if proc != nil {
 		proc.Close(s.cfg.Timings.KillGrace)
 	}

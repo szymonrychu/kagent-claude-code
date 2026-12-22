@@ -64,6 +64,9 @@ type Process struct {
 	staleInput bool       // a refused prompt left its paste in the input box
 	lastEsc    time.Time
 
+	sigMu  sync.Mutex // orders signalGroup against the reap
+	reaped bool       // the child was waited for: its pid may be reused
+
 	stateMu  sync.Mutex
 	closed   bool
 	exited   bool
@@ -135,7 +138,15 @@ func (p *Process) readLoop() {
 }
 
 func (p *Process) waitLoop() {
+	// While the leader is a zombie its pid, hence the group id, cannot be reused: kill what the
+	// group left behind (a tool's children) before reaping.
+	if waitExited(p.Pid()) {
+		p.signalGroup(syscall.SIGKILL)
+	}
+	p.sigMu.Lock()
 	_ = p.cmd.Wait()
+	p.reaped = true
+	p.sigMu.Unlock()
 	code := p.cmd.ProcessState.ExitCode()
 	// Drain what the child said last; a grandchild holding the slave must not hold us up.
 	select {
@@ -284,13 +295,14 @@ func (p *Process) Escape(guard func() bool) (bool, error) {
 	return true, nil
 }
 
-// signalGroup signals the child's process group unless the child was reaped: its pid (and so the
+// signalGroup signals the child's process group unless the child was reaped (waitLoop kills the group once
+// the leader exited, before it reaps it): its pid (and so the
 // group id) may be reused by then.
 func (p *Process) signalGroup(sig syscall.Signal) {
-	select {
-	case <-p.done:
+	p.sigMu.Lock()
+	defer p.sigMu.Unlock()
+	if p.reaped {
 		return
-	default:
 	}
 	_ = syscall.Kill(-p.Pid(), sig)
 }

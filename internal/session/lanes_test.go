@@ -116,7 +116,7 @@ func TestMessageLeftAtTurnEndRunsAsANewTurn(t *testing.T) {
 }
 
 func TestMessageOfAnEarlierTurnIsDroppedWhenALaterTurnEnds(t *testing.T) {
-	h := newHarness(t, scenario("", turnOf("slow", false, 0, `{"sleep": 30}`)))
+	h := newHarness(t, scenario("", `{"match": "slow", "drop_queue": true, "steps": [{"sleep": 30}]}`))
 	h.start()
 	turnID := h.submit("slow one")
 	h.wait("turn started", ofType(EventTurnStarted))
@@ -124,7 +124,7 @@ func TestMessageOfAnEarlierTurnIsDroppedWhenALaterTurnEnds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := h.sess.Interrupt(context.Background()); err != nil { // the fake discards its queue
+	if err := h.sess.Interrupt(context.Background()); err != nil { // the fake drops its queue
 		t.Fatal(err)
 	}
 	h.wait("interrupted", ofType(EventTurnInterrupted))
@@ -186,4 +186,26 @@ func TestDialogPatternTypedInThePromptIsNotADialog(t *testing.T) {
 		t.Fatal("an echoed prompt must not open a dialog")
 	}
 	h.wait("completed", ofType(EventTurnCompleted))
+}
+
+func TestMessageQueuedAtInterruptRunsAsANewTurn(t *testing.T) {
+	h := newHarness(t, scenario("", turnOf("long", false, 0, `{"sleep": 30}`)))
+	h.start()
+	turnID := h.submit("a long one")
+	h.wait("turn started", ofType(EventTurnStarted))
+	waitHookSeen(t, h, "UserPromptSubmit")
+	d, err := h.sess.Deliver("after the interrupt", LaneRegular)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.sess.Interrupt(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	h.wait("interrupted", func(e Event) bool { return e.Type == EventTurnInterrupted && e.TurnID == turnID })
+	delivered := h.wait("delivered", ofType(EventMessageDelivered))
+	if delivered.MessageID != d.MessageID || !delivered.NewTurn || delivered.TurnID == turnID {
+		t.Fatalf("delivered %+v, first turn %s", delivered, turnID)
+	}
+	h.wait("second turn", func(e Event) bool { return e.Type == EventTurnStarted && e.TurnID == delivered.TurnID })
+	h.wait("second completed", func(e Event) bool { return e.Type == EventTurnCompleted && e.TurnID == delivered.TurnID })
 }
