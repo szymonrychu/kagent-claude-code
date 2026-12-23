@@ -122,9 +122,10 @@ func (r *Runner) pollOnce(ctx context.Context, session string, wait time.Duratio
 }
 
 // abandonPoll lets a poll that is in flight at stop finish in the background: whatever it claimed
-// is acked refused: approval_pending when the turn parked for an approval (any-agents then answers
+// is acked refused: approval_pending when the turn parked for an approval at stop (any-agents then answers
 // the sender instead of queueing, decision 314), turn_ended otherwise. The next poller waits for it (settleInbox).
 func (r *Runner) abandonPoll(session string, ch <-chan pollResult) {
+	reason := r.endedReason() // the state at stop: an approval resolved before the poll returns must not change it
 	done := make(chan struct{})
 	r.inboxS.mu.Lock()
 	r.inboxS.bgDone = done
@@ -132,7 +133,6 @@ func (r *Runner) abandonPoll(session string, ch <-chan pollResult) {
 	go func() {
 		defer close(done)
 		res := <-ch
-		reason := r.endedReason()
 		for _, m := range res.msgs {
 			r.queueAck(session, m.ID, inbox.ResultRefused, reason)
 		}

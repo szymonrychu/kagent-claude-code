@@ -624,26 +624,40 @@ func TestFollowOnKeepsANewTurnEventThatArrivesBeforeTheTypingIsRecorded(t *testi
 
 func TestInboxAbandonedPollRefusesApprovalPendingWhenTheTurnParked(t *testing.T) {
 	f := newFakeAnyAgents(t)
-	f.hold = 2 * time.Second
 	g := inboxRig(t, f, scenario())
-	if _, err := g.r.Run(testCtx(t), turn("one"), &recSink{}); err != nil {
-		t.Fatal(err)
-	}
 	g.r.mu.Lock()
 	g.r.parked = &pendingTurn{} // drive returned Pending: the turn is parked for an approval
 	g.r.mu.Unlock()
-	f.push("m5", "claimed while parked", "regular") // the abandoned poll claims it
-	deadline := time.Now().Add(10 * time.Second)
-	for len(f.ackList()) == 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
+	ch := make(chan pollResult, 1)
+	g.r.abandonPoll("ctx-1", ch)
+	g.r.mu.Lock()
+	g.r.parked = nil // the owner approves before the abandoned poll returns
+	g.r.mu.Unlock()
+	ch <- pollResult{msgs: []inbox.Message{{ID: "m5", Text: "claimed while parked", Lane: "regular"}}}
+	g.r.settleInbox(context.Background())
 	acks := f.ackList()
 	if len(acks) != 1 || acks[0]["id"] != "m5" || acks[0]["result"] != "refused" || acks[0]["reason"] != "approval_pending" {
 		t.Fatalf("acks %v", acks)
 	}
+}
+
+func TestInboxAbandonedPollKeepsTurnEndedWhenALaterTurnParks(t *testing.T) {
+	f := newFakeAnyAgents(t)
+	g := inboxRig(t, f, scenario())
+	ch := make(chan pollResult, 1)
+	g.r.abandonPoll("ctx-1", ch) // the turn ended normally at stop
+	g.r.mu.Lock()
+	g.r.parked = &pendingTurn{} // a later turn parks before the poll returns
+	g.r.mu.Unlock()
+	ch <- pollResult{msgs: []inbox.Message{{ID: "m6", Text: "x", Lane: "regular"}}}
+	g.r.settleInbox(context.Background())
 	g.r.mu.Lock()
 	g.r.parked = nil
 	g.r.mu.Unlock()
+	acks := f.ackList()
+	if len(acks) != 1 || acks[0]["id"] != "m6" || acks[0]["reason"] != "turn_ended" {
+		t.Fatalf("acks %v", acks)
+	}
 }
 
 func TestInboxFlushAcksStopsWithTheCallerContext(t *testing.T) {

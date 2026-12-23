@@ -30,7 +30,8 @@ The Harness must now use `claude: {}` plus `workload.image`, no longer `byo: {}`
   an A2A input-required task through a PreToolUse http hook. Resume answers the waiting hook; after
   an Actor suspension the pending record on `/data` is replayed as a prompt. Parallel protected
   calls are denied while one is pending.
-- `Runner.Deliver`, a seam for typing text into a running turn (refused while an approval is pending); the inbox poller uses `Session.DeliverInto`, not this.
+- `Runner.Deliver`, a seam for typing text into a running turn (refused while an approval is
+  pending); the inbox poller uses `Session.DeliverInto`, not this.
 - Image on `ghcr.io/kagent-dev/kagent/claude-harness:1.0.2`: latest Claude Code native musl build
   (sha256 checked against its manifest), tini, mise, gh, glab, the OAuth entrypoint and a static
   `/etc/claude-code/managed-settings.json` (tested against `settings.RenderManaged`).

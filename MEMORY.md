@@ -25,7 +25,8 @@
   interrupt = Ctrl+Enter CSI-u `ESC[13;5u`, send now). A message still unread when its turn ends is kept
   (never retyped): Claude runs it as a turn of its own (message_delivered with NewTurn, then
   turn_started; only a message the poller typed, not one from `Runner.Deliver`; the typed set is
-  kept across an approval park and the typing is counted in flight so a Stop cannot race the record);
+  kept across an approval park and the typing is counted in flight so a Stop cannot race the
+  record);
   one still unread when a later turn ends is dropped (`not_delivered`).
 - 2026-12-22 `go test -race` needs cgo and gcc, which the dev sandbox lacks (mise sets
   CGO_ENABLED=0); the PTY tests were not run with the race detector locally. `go mod tidy` could
@@ -77,8 +78,9 @@
   turn is refused `turn_ended` (`not_ready` before the turn started). An ack that fails after its
   retries stays owed on the Runner and is retried with backoff before any later poll, also by the
   next turn's poller. At stop a poll in flight finishes in the background (uncancelled, bounded);
-  what it claims is refused `turn_ended` and the next poller waits for it. Backoff 1s doubling to
-  30s (404/403 start at 30s).
+  what it claims is refused `approval_pending` if the turn was parked for an approval at stop
+  (decided at stop, not when the poll returns), `turn_ended` otherwise, and the next poller waits
+  for it. Backoff 1s doubling to 30s (404/403 start at 30s).
 - 2026-12-23 Decision 314 (approval pending): the poller keeps polling while `hasPending()` (hook
   blocked); a message claimed then is acked refused `approval_pending` and any-agents answers the
   sender with a notice, it is not queued. The poller does not run while the turn is parked
