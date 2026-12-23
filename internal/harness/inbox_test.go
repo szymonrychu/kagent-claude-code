@@ -562,34 +562,6 @@ func TestTypedMessagesSurviveAnApprovalPark(t *testing.T) {
 	}
 }
 
-func TestInboxPausesPollingWhileApprovalPending(t *testing.T) {
-	f := newFakeAnyAgents(t)
-	g := inboxRig(t, f, scenario())
-	g.r.mu.Lock()
-	g.r.pend = &livePending{}
-	g.r.mu.Unlock()
-	stop := g.r.startInbox("ctx-1")
-	defer stop()
-	f.push("m8", "waits in the inbox", "regular")
-	time.Sleep(300 * time.Millisecond)
-	if n := f.pollCount(); n != 0 {
-		t.Fatalf("%d polls while an approval was pending", n)
-	}
-	if acks := f.ackList(); len(acks) != 0 {
-		t.Fatalf("acks %v", acks)
-	}
-	g.r.mu.Lock()
-	g.r.pend = nil
-	g.r.mu.Unlock()
-	deadline := time.Now().Add(5 * time.Second)
-	for len(f.ackList()) == 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if acks := f.ackList(); len(acks) != 1 || acks[0]["id"] != "m8" {
-		t.Fatalf("the message was not claimed once the approval ended: %v", acks)
-	}
-}
-
 func TestInboxSettleDoesNotWaitOnABackgroundFlushPastTheContext(t *testing.T) {
 	f := newFakeAnyAgents(t)
 	f.slowID, f.ackWait = "m9", 1500*time.Millisecond

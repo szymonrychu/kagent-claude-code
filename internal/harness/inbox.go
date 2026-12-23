@@ -77,14 +77,6 @@ func (r *Runner) pollInbox(ctx context.Context, session string) {
 		if !r.settleInbox(ctx) {
 			return
 		}
-		// While an approval is pending nothing is claimed: the messages stay in the any-agents inbox
-		// and the poller of the resumed turn claims them.
-		for r.hasPending() && ctx.Err() == nil {
-			sleepCtx(ctx, tm.minPoll)
-		}
-		if ctx.Err() != nil {
-			return
-		}
 		began := time.Now()
 		res, ok := r.pollOnce(ctx, session, tm.wait)
 		if !ok {

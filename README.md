@@ -113,13 +113,12 @@ turn. Each claimed message is typed into the running turn only (`Session.Deliver
 turn; lane `interrupt` is Ctrl+Enter, anything else Enter) and then acked `delivered`, meaning it is in Claude's input
 queue of the running turn and reaches the model at the next tool boundary. A message is never
 started as a new turn by the poller. One that cannot be typed is acked `refused` with a short
-reason (`approval_pending` only for a claim already in flight when an approval starts, `dialog_open`, `no_session`, `session_dead`, `turn_ended`,
-`not_ready`, ...), and any-agents queues it for later. No poll is sent while an ack is
+reason (`approval_pending`, `dialog_open`, `no_session`, `session_dead`, `turn_ended`,
+`not_ready`, ...), and any-agents queues it for later, except `approval_pending`: any-agents answers the sender with a notice and does not queue it (decision 314). No poll is sent while an ack is
 outstanding: a failed ack is retried with backoff, also by the next turn. Polling starts once the
-prompt is submitted and stops when the turn ends or parks for an approval. While an approval is pending (the
-hook is blocked, before the park) the poller stops polling, so messages stay in the any-agents inbox and
-the poller of the resumed turn claims them and types them first; nothing is typed into the waiting PTY,
-which may be gone if the Actor is suspended. A poll in flight
+prompt is submitted and stops when the turn ends or parks for an approval. While an approval is pending
+(the hook is blocked, before the park) a claimed message is refused `approval_pending`; nothing is typed
+into the waiting PTY, which may be gone if the Actor is suspended. A poll in flight
 finishes in the background and what it claims is refused `turn_ended`. If Claude runs a message
 the poller typed as a follow-on turn after the first one ends, that turn is streamed in the same
 A2A turn (the result is the last turn's; at most 8 follow-on turns, 10s wait for each to start).
