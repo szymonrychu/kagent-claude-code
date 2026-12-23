@@ -51,7 +51,7 @@ kind: Agent
 metadata: {name: claude-code, namespace: agents}
 spec:
   harnessRef: {name: claude-code}
-  egressPolicyRefs: [{name: claude-oauth}]
+  egressPolicyRefs: [{name: claude-oauth}, {name: any-agents-inbox}]
 ```
 
 Field names follow the kagent v1.0.2 `v1alpha3` types; check them against your cluster. The Secret
@@ -138,6 +138,7 @@ apiVersion: api.kagent.dev/v1alpha3
 kind: EgressPolicy
 metadata:
   name: any-agents-inbox
+  namespace: agents
 spec:
   destinations:
   - origin: http://any-agents-server.any-agents.svc.cluster.local:8085
@@ -148,6 +149,9 @@ spec:
         audiences: [any-agents]
         expirationSeconds: 900
 ```
+
+kagent applies an EgressPolicy only to Agents in its namespace that list it, so the Agent must
+reference `any-agents-inbox` in `egressPolicyRefs` (see the Agent example above).
 
 any-agents answers 404 when the caller is not the session's agent actor and 403 when it is not
 an agent; the poller then retries only every 30s.
