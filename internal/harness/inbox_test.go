@@ -621,3 +621,77 @@ func TestFollowOnKeepsANewTurnEventThatArrivesBeforeTheTypingIsRecorded(t *testi
 		t.Fatal("followOn did not return")
 	}
 }
+
+func TestInboxAbandonedPollRefusesApprovalPendingWhenTheTurnParked(t *testing.T) {
+	f := newFakeAnyAgents(t)
+	f.hold = 2 * time.Second
+	g := inboxRig(t, f, scenario())
+	if _, err := g.r.Run(testCtx(t), turn("one"), &recSink{}); err != nil {
+		t.Fatal(err)
+	}
+	g.r.mu.Lock()
+	g.r.parked = &pendingTurn{} // drive returned Pending: the turn is parked for an approval
+	g.r.mu.Unlock()
+	f.push("m5", "claimed while parked", "regular") // the abandoned poll claims it
+	deadline := time.Now().Add(10 * time.Second)
+	for len(f.ackList()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	acks := f.ackList()
+	if len(acks) != 1 || acks[0]["id"] != "m5" || acks[0]["result"] != "refused" || acks[0]["reason"] != "approval_pending" {
+		t.Fatalf("acks %v", acks)
+	}
+	g.r.mu.Lock()
+	g.r.parked = nil
+	g.r.mu.Unlock()
+}
+
+func TestInboxFlushAcksStopsWithTheCallerContext(t *testing.T) {
+	f := newFakeAnyAgents(t)
+	f.slowID, f.ackWait = "m1", 1500*time.Millisecond
+	g := inboxRig(t, f, scenario())
+	g.r.queueAck("ctx-1", "m1", inbox.ResultDelivered, "")
+	g.r.queueAck("ctx-1", "m2", inbox.ResultDelivered, "")
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	began := time.Now()
+	if g.r.flushAcks(ctx, inboxAckTries) {
+		t.Fatal("flush reported success with acks owed")
+	}
+	if took := time.Since(began); took > 700*time.Millisecond {
+		t.Fatalf("flushAcks outlived its context: %v", took)
+	}
+	g.r.inboxS.mu.Lock()
+	owed := len(g.r.inboxS.acks)
+	g.r.inboxS.mu.Unlock()
+	if owed != 2 {
+		t.Fatalf("%d acks owed, want both still queued", owed)
+	}
+	if !g.r.settleInbox(context.Background()) {
+		t.Fatal("settle failed")
+	}
+	// The cancelled request may have reached the server; the retry and the next ack follow it.
+	acks := f.ackList()
+	if n := len(acks); n < 2 || acks[n-2]["id"] != "m1" || acks[n-1]["id"] != "m2" {
+		t.Fatalf("acks %v", acks)
+	}
+}
+
+func TestConsumeFollowOnLimitDoesNotRetargetTheTurn(t *testing.T) {
+	g, sess := sessionAfterRun(t)
+	g.r.setTurn("t0")
+	for i := 0; i <= maxFollowOn; i++ {
+		cur, next, id := fmt.Sprintf("t%d", i), fmt.Sprintf("t%d", i+1), fmt.Sprintf("m%d", i+1)
+		g.r.mu.Lock()
+		g.r.noteTypedLocked(id)
+		g.r.mu.Unlock()
+		g.r.injectEvent(session.Event{Type: session.EventTurnCompleted, TurnID: cur})
+		g.r.injectEvent(session.Event{Type: session.EventMessageDelivered, MessageID: id, TurnID: next, NewTurn: true})
+	}
+	if _, err := g.r.consume(testCtx(t), &recSink{}, sess, "t0"); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := g.r.currentTurn(), fmt.Sprintf("t%d", maxFollowOn); got != want {
+		t.Fatalf("poller targets %q after the limit, want %q", got, want)
+	}
+}

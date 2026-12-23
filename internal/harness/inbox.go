@@ -122,7 +122,8 @@ func (r *Runner) pollOnce(ctx context.Context, session string, wait time.Duratio
 }
 
 // abandonPoll lets a poll that is in flight at stop finish in the background: whatever it claimed
-// is acked refused turn_ended. The next poller waits for it (settleInbox).
+// is acked refused: approval_pending when the turn parked for an approval (any-agents then answers
+// the sender instead of queueing, decision 314), turn_ended otherwise. The next poller waits for it (settleInbox).
 func (r *Runner) abandonPoll(session string, ch <-chan pollResult) {
 	done := make(chan struct{})
 	r.inboxS.mu.Lock()
@@ -131,8 +132,9 @@ func (r *Runner) abandonPoll(session string, ch <-chan pollResult) {
 	go func() {
 		defer close(done)
 		res := <-ch
+		reason := r.endedReason()
 		for _, m := range res.msgs {
-			r.queueAck(session, m.ID, inbox.ResultRefused, "turn_ended")
+			r.queueAck(session, m.ID, inbox.ResultRefused, reason)
 		}
 		r.flushAcks(context.Background(), inboxAckTries)
 	}()
@@ -193,7 +195,7 @@ func sleepCtx(ctx context.Context, d time.Duration) {
 func (r *Runner) handleInbox(ctx context.Context, sessionID string, m inbox.Message) {
 	result, reason := inbox.ResultDelivered, ""
 	if ctx.Err() != nil {
-		result, reason = inbox.ResultRefused, "turn_ended"
+		result, reason = inbox.ResultRefused, r.endedReason()
 	} else {
 		lane := session.LaneRegular
 		if m.Lane == "interrupt" {
@@ -208,6 +210,15 @@ func (r *Runner) handleInbox(ctx context.Context, sessionID string, m inbox.Mess
 		}
 	}
 	r.ackInbox(ctx, sessionID, m.ID, result, reason)
+}
+
+// endedReason is why a message claimed after the poller stopped is refused: the turn parked for an
+// approval, or it ended.
+func (r *Runner) endedReason() string {
+	if r.hasPending() {
+		return "approval_pending"
+	}
+	return "turn_ended"
 }
 
 func refusalReason(err error) string {
@@ -256,7 +267,8 @@ func (r *Runner) ackInbox(ctx context.Context, sessionID, msgID, result, reason 
 }
 
 // flushAcks sends the owed acks in order, trying each up to tries times; true when none is owed.
-// Waiting for another flush to finish ends with ctx: false then, the acks stay owed.
+// Waiting for another flush to finish ends with ctx, as does an ack in flight: false then, the acks
+// not sent stay owed.
 func (r *Runner) flushAcks(ctx context.Context, tries int) bool {
 	s := &r.inboxS
 	select {
@@ -266,6 +278,9 @@ func (r *Runner) flushAcks(ctx context.Context, tries int) bool {
 	}
 	defer func() { <-s.flush }()
 	for {
+		if ctx.Err() != nil {
+			return false
+		}
 		s.mu.Lock()
 		if len(s.acks) == 0 {
 			s.mu.Unlock()
@@ -276,10 +291,13 @@ func (r *Runner) flushAcks(ctx context.Context, tries int) bool {
 		var err error
 		for try := 0; try < tries; try++ {
 			if try > 0 {
-				time.Sleep(r.inboxTm.ackRetry)
+				sleepCtx(ctx, r.inboxTm.ackRetry)
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), inboxAckTimeout)
-			err = r.inbox.Ack(ctx, a.session, a.id, a.result, a.reason)
+			if ctx.Err() != nil {
+				return false
+			}
+			actx, cancel := context.WithTimeout(ctx, inboxAckTimeout)
+			err = r.inbox.Ack(actx, a.session, a.id, a.result, a.reason)
 			cancel()
 			if err == nil || errors.Is(err, inbox.ErrNotFound) || errors.Is(err, inbox.ErrForbidden) {
 				break

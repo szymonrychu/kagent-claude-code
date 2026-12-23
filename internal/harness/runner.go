@@ -458,12 +458,13 @@ func (r *Runner) consume(ctx context.Context, sink runtime.EventSink, sess *sess
 		if err != nil || out.Pending != nil || out.Failure != nil || ctx.Err() != nil {
 			return out, err
 		}
-		next, ok := r.followOn(ctx, sess)
-		if !ok {
+		if follow >= maxFollowOn && r.typedPending() > 0 {
+			// Checked before followOn: it points the poller at the turn it returns.
+			slog.Warn("too many follow-on turns; the rest is left to Claude", "limit", maxFollowOn)
 			return out, nil
 		}
-		if follow >= maxFollowOn {
-			slog.Warn("too many follow-on turns; the rest is left to Claude", "limit", maxFollowOn)
+		next, ok := r.followOn(ctx, sess)
+		if !ok {
 			return out, nil
 		}
 		turnID = next

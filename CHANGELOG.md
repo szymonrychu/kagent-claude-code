@@ -11,8 +11,9 @@ Mid-turn messages (S-90, T-724).
   turn with `Session.DeliverInto` (regular or interrupt lane; only into the running turn, never a
   new turn) and acked `delivered` or `refused` (`approval_pending`, `dialog_open`, `turn_ended`,
   ...). A message Claude runs as a follow-on turn is streamed in the same A2A turn (at most 8
-  follow-on turns, 10s wait for each to start). During a pending approval a claimed message is refused `approval_pending` and any-agents answers the sender with a notice; it is not queued (decision 314). No credential is sent; the egress gateway injects
-  the actorJwt.
+  follow-on turns, 10s wait for each to start). During a pending approval a claimed message is
+  refused `approval_pending` and any-agents answers the sender with a notice; it is not queued
+  (decision 314). No credential is sent; the egress gateway injects the actorJwt.
 
 ## v0.2.0 - 2026-12-22
 
