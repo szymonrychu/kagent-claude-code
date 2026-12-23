@@ -220,6 +220,7 @@ func TestInboxLateClaimedMessageIsRefusedTurnEnded(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	g.r.handleInbox(ctx, "ctx-1", inbox.Message{ID: "m9", Text: "late", Lane: "regular"})
+	g.r.settleInbox(context.Background()) // the ack of an ended turn is flushed in the background
 	acks := f.ackList()
 	if len(acks) != 1 || acks[0]["result"] != "refused" || acks[0]["reason"] != "turn_ended" {
 		t.Fatalf("acks %v", acks)
@@ -456,5 +457,107 @@ func TestInboxNeverStartsATurnAndMapsReasons(t *testing.T) {
 	}
 	if g.typed("too late") || g.typed("too early") {
 		t.Fatal("the poller started a turn")
+	}
+}
+
+func TestInboxAckDoesNotHoldTurnEndPastTheContext(t *testing.T) {
+	f := newFakeAnyAgents(t)
+	f.slowID, f.ackWait = "m1", 1500*time.Millisecond
+	g := inboxRig(t, f, scenario())
+	if _, err := g.r.Run(testCtx(t), turn("one"), &recSink{}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	began := time.Now()
+	g.r.handleInbox(ctx, "ctx-1", inbox.Message{ID: "m1", Text: "late", Lane: "regular"})
+	if took := time.Since(began); took > 700*time.Millisecond {
+		t.Fatalf("handleInbox held the turn end for %v", took)
+	}
+	// The ack is still sent, and the next poller settles it before polling.
+	if !g.r.settleInbox(context.Background()) {
+		t.Fatal("settle failed")
+	}
+	if acks := f.ackList(); len(acks) != 1 || acks[0]["id"] != "m1" || acks[0]["reason"] != "turn_ended" {
+		t.Fatalf("acks %v", acks)
+	}
+}
+
+// sessionAfterRun is a Runner with a live idle session.
+func sessionAfterRun(t *testing.T) (*rig, *session.Session) {
+	t.Helper()
+	g := inboxRig(t, newFakeAnyAgents(t), scenario())
+	if _, err := g.r.Run(testCtx(t), turn("one"), &recSink{}); err != nil {
+		t.Fatal(err)
+	}
+	g.r.mu.Lock()
+	defer g.r.mu.Unlock()
+	return g, g.r.sess
+}
+
+func (r *Runner) injectEvent(e session.Event) {
+	r.mu.Lock()
+	r.evq = append(r.evq, e)
+	r.mu.Unlock()
+	select {
+	case r.evWake <- struct{}{}:
+	default:
+	}
+}
+
+func TestFollowOnIgnoresMessagesThePollerDidNotType(t *testing.T) {
+	g, sess := sessionAfterRun(t)
+	g.r.injectEvent(session.Event{Type: session.EventMessageDelivered, MessageID: "pub", TurnID: "t9", NewTurn: true})
+	if id, ok := g.r.followOn(testCtx(t), sess); ok {
+		t.Fatalf("followed a message typed through Runner.Deliver: %s", id)
+	}
+}
+
+func TestFollowOnWaitsForTypingInFlight(t *testing.T) {
+	g, sess := sessionAfterRun(t)
+	g.r.mu.Lock()
+	g.r.typing = 1 // deliverInto returned from the session but has not recorded the message yet
+	g.r.mu.Unlock()
+	type res struct {
+		id string
+		ok bool
+	}
+	done := make(chan res, 1)
+	go func() { id, ok := g.r.followOn(testCtx(t), sess); done <- res{id, ok} }()
+	select {
+	case r := <-done:
+		t.Fatalf("followOn concluded while a message was being typed: %+v", r)
+	case <-time.After(150 * time.Millisecond):
+	}
+	g.r.mu.Lock()
+	g.r.typing--
+	g.r.noteTypedLocked("late")
+	g.r.mu.Unlock()
+	g.r.injectEvent(session.Event{Type: session.EventMessageDelivered, MessageID: "late", TurnID: "t2", NewTurn: true})
+	select {
+	case r := <-done:
+		if !r.ok || r.id != "t2" {
+			t.Fatalf("followOn %+v", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("followOn did not return")
+	}
+}
+
+func TestTypedMessagesSurviveAnApprovalPark(t *testing.T) {
+	g := newRig(t, scenario(dangerScenario))
+	sink := &recSink{}
+	p := runToPending(t, g, "kick it", sink)
+	g.r.mu.Lock()
+	g.r.typed["mTyped"] = false // noted before the park (true would hold the resumed turn open for followOnWait)
+	g.r.mu.Unlock()
+	if _, err := p.Resume(testCtx(t), &runtime.ApprovalDecision{ID: p.Request().(*runtime.ApprovalRequest).ID, Approved: false}, sink); err != nil {
+		t.Fatal(err)
+	}
+	g.r.mu.Lock()
+	_, kept := g.r.typed["mTyped"]
+	g.r.mu.Unlock()
+	if !kept {
+		t.Fatal("resume discarded a message typed before the park")
 	}
 }

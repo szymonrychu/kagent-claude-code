@@ -108,17 +108,19 @@ lane is Ctrl+Enter (now). Delivery is refused while an approval is pending.
 With `ANY_AGENTS_INBOX_URL` set (for example
 `http://any-agents-server.any-agents.svc.cluster.local:8085`) the harness long-polls the
 any-agents inbox of the session while a turn runs. The session id is the A2A contextId of the
-turn. Each claimed message is typed into the live turn through `Runner.Deliver` (lane `interrupt`
-is Ctrl+Enter, anything else Enter) and then acked `delivered`, meaning it is in Claude's input
+turn. Each claimed message is typed into the running turn only (`Session.DeliverInto`, never a new
+turn; lane `interrupt` is Ctrl+Enter, anything else Enter) and then acked `delivered`, meaning it is in Claude's input
 queue of the running turn and reaches the model at the next tool boundary. A message is never
 started as a new turn by the poller. One that cannot be typed is acked `refused` with a short
 reason (`approval_pending`, `dialog_open`, `no_session`, `session_dead`, `turn_ended`,
 `not_ready`, ...), and any-agents queues it for later. No poll is sent while an ack is
 outstanding: a failed ack is retried with backoff, also by the next turn. Polling starts once the
 prompt is submitted and stops when the turn ends or parks for an approval; a poll in flight then
-finishes in the background and what it claims is refused `turn_ended`. If Claude runs a typed
-message as a follow-on turn after the first one ends, that turn is streamed in the same A2A turn
-(the result is the last turn's). Failed polls back off from 1s to 30s. Message text is never
+finishes in the background and what it claims is refused `turn_ended`. If Claude runs a message
+the poller typed as a follow-on turn after the first one ends, that turn is streamed in the same
+A2A turn (the result is the last turn's; at most 8 follow-on turns, 10s wait for each to start).
+Messages typed before an approval parks the turn are still followed after the resume. At turn end
+an ack never holds the turn up: it is retried in the background and before the next poll. Failed polls back off from 1s to 30s. Message text is never
 logged. Unset the variable and nothing is polled.
 
 No credential is sent: the Substrate egress gateway injects the agent's actorJwt as the

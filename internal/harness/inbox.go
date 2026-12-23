@@ -199,17 +199,15 @@ func (r *Runner) handleInbox(ctx context.Context, sessionID string, m inbox.Mess
 		if m.Lane == "interrupt" {
 			lane = session.LaneInterrupt
 		}
-		d, err := r.deliverInto(r.currentTurn(), m.Text, lane)
+		_, err := r.deliverInto(r.currentTurn(), m.Text, lane)
 		if err != nil {
 			result, reason = inbox.ResultRefused, refusalReason(err)
 			if reason == "deliver_failed" {
 				slog.Warn("inbox message not delivered", "session", sessionID, "message", m.ID, "error_class", fmt.Sprintf("%T", err))
 			}
-		} else {
-			r.noteTyped(d.MessageID)
 		}
 	}
-	r.ackInbox(sessionID, m.ID, result, reason)
+	r.ackInbox(ctx, sessionID, m.ID, result, reason)
 }
 
 func refusalReason(err error) string {
@@ -240,12 +238,21 @@ func (r *Runner) queueAck(sessionID, msgID, result, reason string) {
 	s.mu.Unlock()
 }
 
-// ackInbox acks with a context of its own (the poller's may be canceled) and retries briefly. An
-// ack that still fails stays owed: no poll is sent before it is accepted (settleInbox). The
-// message text is never logged.
-func (r *Runner) ackInbox(sessionID, msgID, result, reason string) {
+// ackInbox queues the ack and flushes it with retries, but never holds the caller past ctx (the
+// poller's): turn end must not wait on a slow any-agents. Once ctx ends the flush carries on in the
+// background and the ack stays owed; no poll is sent before it is accepted (settleInbox waits for
+// the flush). The message text is never logged.
+func (r *Runner) ackInbox(ctx context.Context, sessionID, msgID, result, reason string) {
 	r.queueAck(sessionID, msgID, result, reason)
-	r.flushAcks(inboxAckTries)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.flushAcks(inboxAckTries)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
 }
 
 // flushAcks sends the owed acks in order, trying each up to tries times; true when none is owed.

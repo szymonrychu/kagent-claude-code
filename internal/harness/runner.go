@@ -114,6 +114,7 @@ type Runner struct {
 	inbox     *inbox.Client // nil: mid-turn messages are off
 	inboxTm   inboxTimings
 	inboxS    inboxState
+	typing    int                 // deliverInto calls in flight: their message is not in typed yet
 	typed     map[string]bool     // messages the poller typed that the transcript has not shown yet (true), or shown before the poller noted them (false)
 	tap       func(session.Event) // tests: sees every session event
 }
@@ -352,13 +353,12 @@ func (r *Runner) currentTurn() string {
 	return r.turnID
 }
 
-// noteTyped remembers a message the poller typed until the transcript shows it was read.
-func (r *Runner) noteTyped(id string) {
+// noteTypedLocked remembers a message the poller typed until the transcript shows it was read.
+// r.mu is held.
+func (r *Runner) noteTypedLocked(id string) {
 	if id == "" {
 		return
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	if pending, seen := r.typed[id]; seen && !pending { // the event came first
 		delete(r.typed, id)
 		return
@@ -366,24 +366,27 @@ func (r *Runner) noteTyped(id string) {
 	r.typed[id] = true
 }
 
-// noteRead settles a message after its message_delivered or message_dropped event.
-func (r *Runner) noteRead(id string) {
+// noteRead settles a message after its message_delivered or message_dropped event. It reports
+// whether the poller had typed it and it was still pending.
+func (r *Runner) noteRead(id string) bool {
 	if id == "" {
-		return
+		return false
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.typed[id] {
 		delete(r.typed, id)
-	} else {
-		r.typed[id] = false
+		return true
 	}
+	r.typed[id] = false
+	return false
 }
 
+// typedPending counts the messages the poller typed that are unread, plus those being typed.
 func (r *Runner) typedPending() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	n := 0
+	n := r.typing
 	for _, pending := range r.typed {
 		if pending {
 			n++
@@ -464,8 +467,7 @@ func (r *Runner) followOn(ctx context.Context, sess *session.Session) (string, b
 			}
 			switch ev.Type {
 			case session.EventMessageDelivered:
-				r.noteRead(ev.MessageID)
-				if ev.NewTurn {
+				if r.noteRead(ev.MessageID) && ev.NewTurn { // only a message the poller typed is followed
 					r.setTurn(ev.TurnID)
 					return ev.TurnID, true
 				}
@@ -706,19 +708,48 @@ func (r *Runner) drainModelCalls(sink runtime.ModelCallSink, turnID string) {
 
 // --- Deliver ---
 
-// Deliver types text into the live session on lane. It is the seam the mid-turn transport uses
-// and refuses while an approval waits for the owner (Claude cannot read it then).
+// Deliver types text into the live session on lane. It refuses while an approval waits for the
+// owner (Claude cannot read it then). It is not what the inbox poller uses (see deliverInto).
 func (r *Runner) Deliver(text string, lane session.Lane) (session.Delivery, error) {
-	return r.deliver(false, "", text, lane)
+	sess, err := r.liveSession()
+	if err != nil {
+		return session.Delivery{}, err
+	}
+	return sess.Deliver(text, lane)
 }
 
-// deliverInto is Deliver restricted to the running turn turnID: it never starts a turn. An empty
-// turnID means the turn has not started yet (ErrNotReady).
+// deliverInto types text into the running turn turnID only: it never starts a turn. An empty
+// turnID means the turn has not started yet (ErrNotReady). While the typing is in flight it is
+// counted in r.typing, which keeps followOn from concluding; the message is recorded in the same
+// critical section that drops the count, so a Stop handled between the typing and the record
+// cannot lose its follow-on turn. A failed delivery records nothing.
 func (r *Runner) deliverInto(turnID, text string, lane session.Lane) (session.Delivery, error) {
-	return r.deliver(true, turnID, text, lane)
+	sess, err := r.liveSession()
+	if err != nil {
+		return session.Delivery{}, err
+	}
+	if turnID == "" {
+		return session.Delivery{}, session.ErrNotReady
+	}
+	r.mu.Lock()
+	r.typing++
+	r.mu.Unlock()
+	d, err := sess.DeliverInto(turnID, text, lane)
+	r.mu.Lock()
+	r.typing--
+	if err == nil {
+		r.noteTypedLocked(d.MessageID)
+	}
+	r.mu.Unlock()
+	select { // a followOn waiting on the count re-checks
+	case r.evWake <- struct{}{}:
+	default:
+	}
+	return d, err
 }
 
-func (r *Runner) deliver(into bool, turnID, text string, lane session.Lane) (session.Delivery, error) {
+// liveSession is the session messages may be typed into, or why none may.
+func (r *Runner) liveSession() (*session.Session, error) {
 	r.mu.Lock()
 	pending, sess := r.pend != nil || r.parked != nil, r.sess
 	r.mu.Unlock()
@@ -729,17 +760,11 @@ func (r *Runner) deliver(into bool, turnID, text string, lane session.Lane) (ses
 	}
 	switch {
 	case pending:
-		return session.Delivery{}, ErrApprovalPending
+		return nil, ErrApprovalPending
 	case sess == nil:
-		return session.Delivery{}, ErrNoSession
+		return nil, ErrNoSession
 	}
-	if into {
-		if turnID == "" {
-			return session.Delivery{}, session.ErrNotReady
-		}
-		return sess.DeliverInto(turnID, text, lane)
-	}
-	return sess.Deliver(text, lane)
+	return sess, nil
 }
 
 // --- helpers shared with the pending turn ---

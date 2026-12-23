@@ -8,9 +8,11 @@ Mid-turn messages (S-90, T-724).
 
 - `internal/inbox` and a per-turn poller in the Runner: with `ANY_AGENTS_INBOX_URL` set, messages
   sent to the session through any-agents are long-polled while a turn runs, typed into the live
-  turn with `Runner.Deliver` (regular or interrupt lane) and acked `delivered` or `refused`
-  (`approval_pending`, `dialog_open`, `turn_ended`, ...). No credential is sent; the egress gateway
-  injects the actorJwt.
+  turn with `Session.DeliverInto` (regular or interrupt lane; only into the running turn, never a
+  new turn) and acked `delivered` or `refused` (`approval_pending`, `dialog_open`, `turn_ended`,
+  ...). A message Claude runs as a follow-on turn is streamed in the same A2A turn (at most 8
+  follow-on turns, 10s wait for each to start). No credential is sent; the egress gateway injects
+  the actorJwt.
 
 ## v0.2.0 - 2026-12-22
 

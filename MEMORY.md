@@ -24,7 +24,9 @@
 - 2026-12-22 Only two message lanes (regular = Enter, queued by Claude to the next tool boundary;
   interrupt = Ctrl+Enter CSI-u `ESC[13;5u`, send now). A message still unread when its turn ends is kept
   (never retyped): Claude runs it as a turn of its own (message_delivered with NewTurn, then
-  turn_started); one still unread when a later turn ends is dropped (`not_delivered`).
+  turn_started; only a message the poller typed, not one from `Runner.Deliver`; the typed set is
+  kept across an approval park and the typing is counted in flight so a Stop cannot race the record);
+  one still unread when a later turn ends is dropped (`not_delivered`).
 - 2026-12-22 `go test -race` needs cgo and gcc, which the dev sandbox lacks (mise sets
   CGO_ENABLED=0); the PTY tests were not run with the race detector locally. `go mod tidy` could
   not finish offline, so go.mod was edited by hand (creack/pty, x/sys direct); run tidy in CI.
