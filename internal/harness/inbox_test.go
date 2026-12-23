@@ -7,12 +7,16 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/szymonrychu/kagent-claude-code/internal/inbox"
+	"github.com/szymonrychu/kagent-claude-code/internal/session"
+
+	"github.com/kagent-dev/kagent/go/harness/runtime"
 )
 
 // fakeAnyAgents is a scripted any-agents inbox.
@@ -22,7 +26,12 @@ type fakeAnyAgents struct {
 	polls   []time.Time
 	acks    []map[string]string
 	auth    []string
+	events  []string // "poll", "push:id", "ack:id:fail", "ack:id:ok" in arrival order
 	failing bool
+	ackFail int           // the next acks answer 500
+	slowID  string        // the ack of this message id answers after ackWait
+	ackWait time.Duration // see slowID
+	hold    time.Duration // how long an empty poll waits (default 50ms)
 	srv     *httptest.Server
 }
 
@@ -37,6 +46,13 @@ func (f *fakeAnyAgents) push(id, text, lane string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.queue = append(f.queue, map[string]string{"id": id, "text": text, "lane": lane})
+	f.events = append(f.events, "push:"+id)
+}
+
+func (f *fakeAnyAgents) eventList() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.events...)
 }
 
 func (f *fakeAnyAgents) handle(w http.ResponseWriter, r *http.Request) {
@@ -45,21 +61,34 @@ func (f *fakeAnyAgents) handle(w http.ResponseWriter, r *http.Request) {
 	f.auth = append(f.auth, r.Header.Get("Authorization"))
 	if strings.HasSuffix(r.URL.Path, "/inbox/poll") {
 		f.polls = append(f.polls, time.Now())
+		f.events = append(f.events, "poll")
+		hold := f.hold
+		if hold == 0 {
+			hold = 50 * time.Millisecond
+		}
 		if f.failing {
 			f.mu.Unlock()
 			http.Error(w, "boom", http.StatusInternalServerError)
 			return
 		}
-		out := f.queue
-		f.queue = nil
 		f.mu.Unlock()
-		if len(out) == 0 {
-			select { // a short long-poll
-			case <-time.After(50 * time.Millisecond):
+		for end := time.Now().Add(hold); time.Now().Before(end); { // a short long-poll
+			f.mu.Lock()
+			n := len(f.queue)
+			f.mu.Unlock()
+			if n > 0 {
+				break
+			}
+			select {
+			case <-time.After(5 * time.Millisecond):
 			case <-r.Context().Done():
 				return
 			}
 		}
+		f.mu.Lock()
+		out := f.queue
+		f.queue = nil
+		f.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{"messages": out})
 		return
 	}
@@ -67,7 +96,22 @@ func (f *fakeAnyAgents) handle(w http.ResponseWriter, r *http.Request) {
 	_ = json.Unmarshal(body, &ack)
 	parts := strings.Split(r.URL.Path, "/")
 	ack["id"] = parts[len(parts)-2]
+	wait := time.Duration(0)
+	if ack["id"] == f.slowID {
+		wait = f.ackWait
+	}
+	if f.ackFail > 0 {
+		f.ackFail--
+		f.events = append(f.events, "ack:"+ack["id"]+":fail")
+		f.mu.Unlock()
+		http.Error(w, "boom", http.StatusInternalServerError)
+		return
+	}
+	f.mu.Unlock()
+	time.Sleep(wait)
+	f.mu.Lock()
 	f.acks = append(f.acks, ack)
+	f.events = append(f.events, "ack:"+ack["id"]+":ok")
 	f.mu.Unlock()
 	_, _ = io.WriteString(w, `{"id":"x","state":"ok"}`)
 }
@@ -242,5 +286,175 @@ func TestInboxBacksOffOnServerErrors(t *testing.T) {
 	first, second := polls[1].Sub(polls[0]), polls[2].Sub(polls[1])
 	if first < 30*time.Millisecond || second < first+20*time.Millisecond {
 		t.Fatalf("gaps %v then %v do not grow", first, second)
+	}
+}
+
+// tapEvents records the session events the Runner sees.
+type tapEvents struct {
+	mu sync.Mutex
+	ev []session.Event
+}
+
+func (g *rig) tap() *tapEvents {
+	tp := &tapEvents{}
+	g.r.tap = func(e session.Event) {
+		tp.mu.Lock()
+		tp.ev = append(tp.ev, e)
+		tp.mu.Unlock()
+	}
+	return tp
+}
+
+func (tp *tapEvents) of(typ session.EventType) []session.Event {
+	tp.mu.Lock()
+	defer tp.mu.Unlock()
+	var out []session.Event
+	for _, e := range tp.ev {
+		if e.Type == typ {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func TestInboxMessageIsReadWithinTheRunningTurn(t *testing.T) {
+	f := newFakeAnyAgents(t)
+	g := inboxRig(t, f, scenario(longTool))
+	tp := g.tap()
+	runLong(t, g, f, "regular")
+	started, done, delivered := tp.of(session.EventTurnStarted), tp.of(session.EventTurnCompleted), tp.of(session.EventMessageDelivered)
+	if len(started) != 1 || len(done) != 1 {
+		t.Fatalf("turns started %d completed %d: want one result", len(started), len(done))
+	}
+	if len(delivered) != 1 || delivered[0].NewTurn || delivered[0].TurnID != started[0].TurnID {
+		t.Fatalf("message_delivered %+v for turn %s", delivered, started[0].TurnID)
+	}
+}
+
+const lateMessage = `{"match":"late","steps":[{"text":"start"},{"tool":"Bash","input":{"command":"ls"},"result":"ok"},{"sleep":1.5},{"text":"final"}]}`
+
+func TestInboxMessageAfterTheLastToolStepRunsInTheSameA2ATurn(t *testing.T) {
+	f := newFakeAnyAgents(t)
+	g := inboxRig(t, f, scenario(lateMessage))
+	tp := g.tap()
+	sink := &recSink{}
+	type result struct {
+		out runtime.Outcome
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		out, err := g.r.Run(testCtx(t), turn("late please"), sink)
+		done <- result{out, err}
+	}()
+	deadline := time.Now().Add(20 * time.Second)
+	for indexOf(sink.snapshot(), "result:toolu_2") < 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	f.push("m1", "one more thing", "regular")
+	res := <-done
+	if res.err != nil || res.out.Failure != nil || res.out.Pending != nil {
+		t.Fatalf("outcome %+v err %v", res.out, res.err)
+	}
+	text := sink.text.String()
+	if !strings.Contains(text, "final") || !strings.HasSuffix(text, "echo: one more thing") {
+		t.Fatalf("the follow-on turn was not streamed last: %q", text)
+	}
+	delivered := tp.of(session.EventMessageDelivered)
+	if len(delivered) != 1 || !delivered[0].NewTurn {
+		t.Fatalf("message_delivered %+v", delivered)
+	}
+	if n := len(tp.of(session.EventTurnCompleted)); n != 2 {
+		t.Fatalf("completed %d turns, want the first and the follow-on", n)
+	}
+	if acks := f.ackList(); len(acks) != 1 || acks[0]["result"] != "delivered" {
+		t.Fatalf("acks %v", acks)
+	}
+	// Claude is idle: the next Run starts clean.
+	if out, err := g.r.Run(testCtx(t), turn("again"), &recSink{}); err != nil || out.Failure != nil {
+		t.Fatalf("next run: %+v %v", out, err)
+	}
+}
+
+func TestInboxNoPollWhileAnAckIsOutstanding(t *testing.T) {
+	f := newFakeAnyAgents(t)
+	f.ackFail = 3 // every try of the first ack fails
+	g := inboxRig(t, f, scenario(longTool))
+	runLong(t, g, f, "regular")
+	ev := f.eventList()
+	first := indexOf(ev, "ack:m1:fail")
+	ok := indexOf(ev, "ack:m1:ok")
+	if first < 0 || ok < first {
+		t.Fatalf("events %v", ev)
+	}
+	if slices.Contains(ev[first:ok], "poll") {
+		t.Fatalf("polled while the ack was outstanding: %v", ev)
+	}
+	if acks := f.ackList(); len(acks) != 1 || acks[0]["result"] != "delivered" {
+		t.Fatalf("acks %v", acks)
+	}
+}
+
+func TestInboxOutstandingAckIsRetriedByTheNextTurn(t *testing.T) {
+	f := newFakeAnyAgents(t)
+	g := inboxRig(t, f, scenario())
+	g.r.queueAck("ctx-1", "m4", inbox.ResultRefused, "turn_ended") // queued, as after failed tries
+	if _, err := g.r.Run(testCtx(t), turn("one"), &recSink{}); err != nil {
+		t.Fatal(err)
+	}
+	ev := f.eventList()
+	if a := indexOf(ev, "ack:m4:ok"); a < 0 || indexOf(ev, "poll") < a {
+		t.Fatalf("the next poller polled before the ack: %v", ev)
+	}
+}
+
+func TestInboxPollInFlightAtStopIsRefusedAndTheNextPollerWaits(t *testing.T) {
+	f := newFakeAnyAgents(t)
+	f.hold = 2 * time.Second
+	f.slowID, f.ackWait = "m5", 400*time.Millisecond
+	g := inboxRig(t, f, scenario())
+	if _, err := g.r.Run(testCtx(t), turn("one"), &recSink{}); err != nil {
+		t.Fatal(err)
+	}
+	f.push("m5", "claimed after the turn", "regular") // the abandoned poll claims it
+	second := make(chan error, 1)
+	go func() { _, err := g.r.Run(testCtx(t), turn("two"), &recSink{}); second <- err }()
+	if err := <-second; err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for len(f.ackList()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	acks := f.ackList()
+	if len(acks) != 1 || acks[0]["id"] != "m5" || acks[0]["result"] != "refused" || acks[0]["reason"] != "turn_ended" {
+		t.Fatalf("acks %v", acks)
+	}
+	if g.typed("claimed after the turn") {
+		t.Fatal("a message claimed after the turn was typed")
+	}
+	ev := f.eventList()
+	if slices.Contains(ev[indexOf(ev, "push:m5"):indexOf(ev, "ack:m5:ok")], "poll") {
+		t.Fatalf("a poll was sent before the ack: %v", ev)
+	}
+}
+
+func TestInboxNeverStartsATurnAndMapsReasons(t *testing.T) {
+	f := newFakeAnyAgents(t)
+	g := inboxRig(t, f, scenario())
+	if _, err := g.r.Run(testCtx(t), turn("one"), &recSink{}); err != nil {
+		t.Fatal(err)
+	}
+	g.r.handleInbox(context.Background(), "ctx-1", inbox.Message{ID: "m1", Text: "too late", Lane: "regular"})
+	g.r.mu.Lock()
+	g.r.turnID = ""
+	g.r.mu.Unlock()
+	g.r.handleInbox(context.Background(), "ctx-1", inbox.Message{ID: "m2", Text: "too early", Lane: "regular"})
+	acks := f.ackList()
+	if len(acks) != 2 || acks[0]["reason"] != "turn_ended" || acks[1]["reason"] != "not_ready" {
+		t.Fatalf("acks %v", acks)
+	}
+	if g.typed("too late") || g.typed("too early") {
+		t.Fatal("the poller started a turn")
 	}
 }

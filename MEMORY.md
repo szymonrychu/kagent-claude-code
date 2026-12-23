@@ -70,12 +70,17 @@
 - 2026-12-23 Mid-turn messages (S-90, T-724, decisions 309, 312, 314, 336): with
   `ANY_AGENTS_INBOX_URL` set, `Runner` runs one poller per active turn (started in `drive` and in
   the live resume, stopped when either returns, so none runs while parked) for the turn's
-  contextId. Each claimed message goes through `Deliver` and is acked before the next poll;
-  failures ack `refused` with a reason, a message claimed after the turn ended is refused
-  `turn_ended`. Stop waits for the poller's acks. Backoff 1s doubling to 30s (404/403 start at 30s).
-- 2026-12-23 The inbox client sends no Authorization header: the egress gateway injects the
-  actorJwt for the origin. kagent's `kagent-credential-injected` placeholder exists only because
-  model SDKs insist on a key; `RunnerConfig.InboxAuthorization` can send it if a gateway needs an
-  existing header to replace. Not verified against a live gateway.
-- 2026-12-23 A Deliver racing the very end of a turn can start a new turn (`NewTurn`); it is acked
-  `delivered` since Claude runs it, but no A2A task streams it.
+  contextId, started only after the prompt was submitted. "Delivered" means typed into the input
+  queue of the running turn (`Session.DeliverInto`, never a new turn); a message with no running
+  turn is refused `turn_ended` (`not_ready` before the turn started). An ack that fails after its
+  retries stays owed on the Runner and is retried with backoff before any later poll, also by the
+  next turn's poller. At stop a poll in flight finishes in the background (uncancelled, bounded);
+  what it claims is refused `turn_ended` and the next poller waits for it. Backoff 1s doubling to
+  30s (404/403 start at 30s).
+- 2026-12-23 The inbox client sends no credential: the egress gateway injects the actorJwt for the
+  origin. Not verified against a live gateway.
+- 2026-12-23 One A2A turn per message: when Claude runs a message the poller typed as a turn of its
+  own (typed after the last tool step; `message_delivered` with NewTurn), `consume` stays in the
+  same Run/Resume and streams that follow-on turn too, with the poller running. It returns the last
+  turn's outcome once no typed message is unread; at most 8 follow-on turns, and 10s wait for one
+  to start. A failed or interrupted turn ends the Run at once.

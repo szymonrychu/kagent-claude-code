@@ -1,9 +1,8 @@
 // Package inbox is the client of any-agents' session inbox: messages sent to the agent's own
 // session are long-polled and acknowledged one by one.
 //
-// The client sends no credential. The Substrate egress gateway injects the agent's actorJwt as an
-// Authorization bearer for the configured origin (EgressPolicy). Config.Authorization can set a
-// placeholder header for a gateway that only replaces an existing one.
+// The client sends no credential: the Substrate egress gateway injects the agent's actorJwt as an
+// Authorization bearer for the configured origin (EgressPolicy).
 package inbox
 
 import (
@@ -18,10 +17,6 @@ import (
 	"strings"
 	"time"
 )
-
-// PlaceholderAuthorization is the value kagent's bootstrap uses where the gateway replaces the
-// credential.
-const PlaceholderAuthorization = "Bearer kagent-credential-injected"
 
 // MaxWait is the longest long-poll any-agents accepts.
 const MaxWait = 30 * time.Second
@@ -54,8 +49,6 @@ type Message struct {
 type Config struct {
 	// BaseURL is the any-agents server, e.g. http://any-agents-server.any-agents.svc.cluster.local:8085.
 	BaseURL string
-	// Authorization, when set, is sent as the Authorization header (see PlaceholderAuthorization).
-	Authorization string
 	// HTTP overrides the http.Client (tests).
 	HTTP *http.Client
 }
@@ -63,7 +56,6 @@ type Config struct {
 // Client talks to any-agents.
 type Client struct {
 	base   string
-	auth   string
 	client *http.Client
 }
 
@@ -73,7 +65,7 @@ func New(cfg Config) *Client {
 	if hc == nil {
 		hc = &http.Client{Timeout: MaxWait + 10*time.Second}
 	}
-	return &Client{base: strings.TrimRight(cfg.BaseURL, "/"), auth: cfg.Authorization, client: hc}
+	return &Client{base: strings.TrimRight(cfg.BaseURL, "/"), client: hc}
 }
 
 // Poll long-polls the session's inbox for up to wait (capped at MaxWait); the returned messages
@@ -107,9 +99,6 @@ func (c *Client) post(ctx context.Context, path string, body, out any) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if c.auth != "" {
-		req.Header.Set("Authorization", c.auth)
-	}
 	resp, err := c.client.Do(req)
 	if err != nil {
 		return redactURL(err)

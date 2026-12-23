@@ -109,18 +109,20 @@ With `ANY_AGENTS_INBOX_URL` set (for example
 `http://any-agents-server.any-agents.svc.cluster.local:8085`) the harness long-polls the
 any-agents inbox of the session while a turn runs. The session id is the A2A contextId of the
 turn. Each claimed message is typed into the live turn through `Runner.Deliver` (lane `interrupt`
-is Ctrl+Enter, anything else Enter) and then acked `delivered`. A message that cannot be typed is
-acked `refused` with a short reason (`approval_pending`, `dialog_open`, `no_session`,
-`session_dead`, `turn_ended`, ...), and any-agents queues it for later. Every claimed message is
-acked before the next poll. Polling runs only while a turn is active: it stops when the turn ends
-or parks for an approval, and starts again with the next turn or resume. Failed polls back off
-from 1s to 30s. Message text and credentials are never logged. Unset the variable and nothing is
-polled.
+is Ctrl+Enter, anything else Enter) and then acked `delivered`, meaning it is in Claude's input
+queue of the running turn and reaches the model at the next tool boundary. A message is never
+started as a new turn by the poller. One that cannot be typed is acked `refused` with a short
+reason (`approval_pending`, `dialog_open`, `no_session`, `session_dead`, `turn_ended`,
+`not_ready`, ...), and any-agents queues it for later. No poll is sent while an ack is
+outstanding: a failed ack is retried with backoff, also by the next turn. Polling starts once the
+prompt is submitted and stops when the turn ends or parks for an approval; a poll in flight then
+finishes in the background and what it claims is refused `turn_ended`. If Claude runs a typed
+message as a follow-on turn after the first one ends, that turn is streamed in the same A2A turn
+(the result is the last turn's). Failed polls back off from 1s to 30s. Message text is never
+logged. Unset the variable and nothing is polled.
 
-The harness sends no credential: the Substrate egress gateway injects the agent's actorJwt as the
-`Authorization` bearer for the origin (the placeholder `Bearer kagent-credential-injected` is only
-needed by a gateway that replaces an existing header; `RunnerConfig.InboxAuthorization` sets it,
-off by default). Example policy, adjust to your EgressPolicy schema:
+No credential is sent: the Substrate egress gateway injects the agent's actorJwt as the
+`Authorization` bearer for the origin. Example policy, adjust to your EgressPolicy schema:
 
 ```yaml
 credentials:

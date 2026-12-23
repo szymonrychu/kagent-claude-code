@@ -264,10 +264,15 @@ func (p *pendingTurn) resumeLive(ctx context.Context, sink runtime.EventSink, ap
 	}
 	r.mu.Unlock()
 	r.setActive(true)
-	stopInbox := r.startInbox(r.contextID())
+	stopInbox := func() {}
 	defer func() { stopInbox(); r.endActive(out.Pending != nil) }()
 	r.noteDecision(p.live.toolID, d)
+	r.mu.Lock()
+	r.turnID = p.turnID
+	r.typed = map[string]bool{}
+	r.mu.Unlock()
 	p.live.answer <- d
+	stopInbox = r.startInbox(r.contextID()) // the answered turn runs again: it takes messages
 	out, err = r.consume(ctx, sink, sess, p.turnID)
 	return out, true, err
 }

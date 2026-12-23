@@ -209,3 +209,28 @@ func TestMessageQueuedAtInterruptRunsAsANewTurn(t *testing.T) {
 	h.wait("second turn", func(e Event) bool { return e.Type == EventTurnStarted && e.TurnID == delivered.TurnID })
 	h.wait("second completed", func(e Event) bool { return e.Type == EventTurnCompleted && e.TurnID == delivered.TurnID })
 }
+
+func TestDeliverIntoNeverStartsATurn(t *testing.T) {
+	h := newHarness(t, scenario("", turnOf("work", false, 0,
+		`{"tool": "Bash", "input": {"command": "ls"}, "result": "a b", "sleep": 0.6}`, `{"text": "all done"}`)))
+	h.start()
+	if _, err := h.sess.DeliverInto("turn-x", "nobody runs", LaneRegular); !errors.Is(err, ErrNoTurn) {
+		t.Fatalf("ready session: %v", err)
+	}
+	turnID := h.submit("do some work")
+	h.wait("tool call", ofType(EventToolCall))
+	if _, err := h.sess.DeliverInto("other-turn", "wrong turn", LaneRegular); !errors.Is(err, ErrNoTurn) {
+		t.Fatalf("wrong turn: %v", err)
+	}
+	d, err := h.sess.DeliverInto(turnID, "also count them", LaneRegular)
+	if err != nil || d.NewTurn || d.TurnID != turnID || d.MessageID == "" {
+		t.Fatalf("delivery = %+v err %v", d, err)
+	}
+	h.wait("completed", ofType(EventTurnCompleted))
+	if _, err := h.sess.DeliverInto(turnID, "too late", LaneRegular); !errors.Is(err, ErrNoTurn) {
+		t.Fatalf("ended turn: %v", err)
+	}
+	if h.events.count(EventTurnStarted) != 1 {
+		t.Fatalf("a turn was started: %v", h.events.types())
+	}
+}

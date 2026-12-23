@@ -69,22 +69,6 @@ func TestAckShape(t *testing.T) {
 	}
 }
 
-func TestPlaceholderAuthorization(t *testing.T) {
-	var gotAuth string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotAuth = r.Header.Get("Authorization")
-		_, _ = io.WriteString(w, `{"messages":[]}`)
-	}))
-	defer srv.Close()
-	c := New(Config{BaseURL: srv.URL, Authorization: PlaceholderAuthorization})
-	if _, err := c.Poll(context.Background(), "s", time.Second); err != nil {
-		t.Fatal(err)
-	}
-	if gotAuth != "Bearer kagent-credential-injected" {
-		t.Fatalf("auth %q", gotAuth)
-	}
-}
-
 func TestStatusErrors(t *testing.T) {
 	for status, want := range map[int]error{404: ErrNotFound, 403: ErrForbidden, 500: ErrServer, 502: ErrServer} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

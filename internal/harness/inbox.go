@@ -3,7 +3,9 @@ package harness
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/szymonrychu/kagent-claude-code/internal/inbox"
@@ -17,6 +19,9 @@ const (
 	inboxBackoffMax = 30 * time.Second
 	inboxAckTimeout = 5 * time.Second
 	inboxAckTries   = 3
+	inboxPollSlack  = 10 * time.Second // a poll that outlives its wait by this is abandoned
+	followOnWait    = 10 * time.Second // how long a typed message may take to start as a follow-on turn
+	maxFollowOn     = 8                // follow-on turns one A2A turn may run
 )
 
 // inboxTimings are the poller's pacing; tests shorten them.
@@ -28,8 +33,21 @@ func defaultInboxTimings() inboxTimings {
 	return inboxTimings{wait: inboxWait, minPoll: inboxMinPoll, backoffMin: inboxBackoffMin, backoffMax: inboxBackoffMax, ackRetry: time.Second}
 }
 
-// startInbox runs the poller for the turn of contextID until the returned stop is called. It is a
-// no-op when the feature is off. stop returns after the poller acked what it had claimed.
+// inboxAck is an ack that any-agents has not accepted yet.
+type inboxAck struct{ session, id, result, reason string }
+
+// inboxState is what the pollers of successive turns share: acks still owed and the poll the last
+// poller left in flight. A new poller settles both before its first poll.
+type inboxState struct {
+	mu     sync.Mutex
+	acks   []inboxAck
+	flush  sync.Mutex    // one flush at a time
+	bgDone chan struct{} // closed when the abandoned poll and its refusals are done; nil when none
+}
+
+// startInbox runs the poller for the running turn of contextID until the returned stop is called.
+// It is a no-op when the feature is off. stop returns once the poller finished what it was
+// handling; a poll still in flight is left to finish in the background (see abandonPoll).
 func (r *Runner) startInbox(contextID string) (stop func()) {
 	if r.inbox == nil || contextID == "" {
 		return func() {}
@@ -46,16 +64,26 @@ func (r *Runner) startInbox(contextID string) (stop func()) {
 	}
 }
 
+// pollResult is the answer of one poll.
+type pollResult struct {
+	msgs []inbox.Message
+	err  error
+}
+
 func (r *Runner) pollInbox(ctx context.Context, session string) {
 	tm := r.inboxTm
 	backoff := time.Duration(0)
 	for ctx.Err() == nil {
+		if !r.settleInbox(ctx) {
+			return
+		}
 		began := time.Now()
-		msgs, err := r.inbox.Poll(ctx, session, tm.wait)
+		res, ok := r.pollOnce(ctx, session, tm.wait)
+		if !ok {
+			return
+		}
+		msgs, err := res.msgs, res.err
 		if err != nil && len(msgs) == 0 {
-			if ctx.Err() != nil {
-				return
-			}
 			backoff = nextBackoff(backoff, tm, err)
 			slog.Warn("inbox poll failed", "session", session, "error", err, "retry_in", backoff)
 			sleepCtx(ctx, backoff)
@@ -72,6 +100,73 @@ func (r *Runner) pollInbox(ctx context.Context, session string) {
 			}
 		}
 	}
+}
+
+// pollOnce long-polls on a context of its own, so the server never claims a message for a request
+// that was canceled half way. When ctx ends first the poll is handed to abandonPoll and ok is false.
+func (r *Runner) pollOnce(ctx context.Context, session string, wait time.Duration) (res pollResult, ok bool) {
+	pctx, cancel := context.WithTimeout(context.Background(), wait+inboxPollSlack)
+	ch := make(chan pollResult, 1)
+	go func() {
+		defer cancel()
+		msgs, err := r.inbox.Poll(pctx, session, wait)
+		ch <- pollResult{msgs, err}
+	}()
+	select {
+	case res = <-ch:
+		return res, true
+	case <-ctx.Done():
+		r.abandonPoll(session, ch)
+		return pollResult{}, false
+	}
+}
+
+// abandonPoll lets a poll that is in flight at stop finish in the background: whatever it claimed
+// is acked refused turn_ended. The next poller waits for it (settleInbox).
+func (r *Runner) abandonPoll(session string, ch <-chan pollResult) {
+	done := make(chan struct{})
+	r.inboxS.mu.Lock()
+	r.inboxS.bgDone = done
+	r.inboxS.mu.Unlock()
+	go func() {
+		defer close(done)
+		res := <-ch
+		for _, m := range res.msgs {
+			r.queueAck(session, m.ID, inbox.ResultRefused, "turn_ended")
+		}
+		r.flushAcks(inboxAckTries)
+	}()
+}
+
+// settleInbox waits until no abandoned poll is in flight and no ack is owed, retrying owed acks
+// with backoff. False when ctx ended first.
+func (r *Runner) settleInbox(ctx context.Context) bool {
+	s := &r.inboxS
+	s.mu.Lock()
+	bg := s.bgDone
+	s.mu.Unlock()
+	if bg != nil {
+		select {
+		case <-bg:
+		case <-ctx.Done():
+			return false
+		}
+		s.mu.Lock()
+		if s.bgDone == bg {
+			s.bgDone = nil
+		}
+		s.mu.Unlock()
+	}
+	backoff := time.Duration(0)
+	for !r.flushAcks(1) {
+		backoff = nextBackoff(backoff, r.inboxTm, nil)
+		slog.Warn("inbox ack still outstanding", "retry_in", backoff)
+		sleepCtx(ctx, backoff)
+		if ctx.Err() != nil {
+			return false
+		}
+	}
+	return ctx.Err() == nil
 }
 
 func nextBackoff(prev time.Duration, tm inboxTimings, err error) time.Duration {
@@ -93,8 +188,8 @@ func sleepCtx(ctx context.Context, d time.Duration) {
 	}
 }
 
-// handleInbox types one claimed message into the turn and acks it. ctx is the poller's: once it
-// ends the turn is over and the message is refused.
+// handleInbox types one claimed message into the running turn and acks it. ctx is the poller's:
+// once it ends the turn is over and the message is refused. The message never starts a turn.
 func (r *Runner) handleInbox(ctx context.Context, sessionID string, m inbox.Message) {
 	result, reason := inbox.ResultDelivered, ""
 	if ctx.Err() != nil {
@@ -104,8 +199,14 @@ func (r *Runner) handleInbox(ctx context.Context, sessionID string, m inbox.Mess
 		if m.Lane == "interrupt" {
 			lane = session.LaneInterrupt
 		}
-		if _, err := r.Deliver(m.Text, lane); err != nil {
+		d, err := r.deliverInto(r.currentTurn(), m.Text, lane)
+		if err != nil {
 			result, reason = inbox.ResultRefused, refusalReason(err)
+			if reason == "deliver_failed" {
+				slog.Warn("inbox message not delivered", "session", sessionID, "message", m.ID, "error_class", fmt.Sprintf("%T", err))
+			}
+		} else {
+			r.noteTyped(d.MessageID)
 		}
 	}
 	r.ackInbox(sessionID, m.ID, result, reason)
@@ -125,28 +226,64 @@ func refusalReason(err error) string {
 		return "slash_command"
 	case errors.Is(err, session.ErrNotReady):
 		return "not_ready"
+	case errors.Is(err, session.ErrBusy), errors.Is(err, session.ErrNoTurn):
+		return "turn_ended"
 	}
 	return "deliver_failed"
 }
 
-// ackInbox acks with a context of its own (the poller's may be canceled) and retries briefly. The
+// queueAck records an ack as owed.
+func (r *Runner) queueAck(sessionID, msgID, result, reason string) {
+	s := &r.inboxS
+	s.mu.Lock()
+	s.acks = append(s.acks, inboxAck{sessionID, msgID, result, reason})
+	s.mu.Unlock()
+}
+
+// ackInbox acks with a context of its own (the poller's may be canceled) and retries briefly. An
+// ack that still fails stays owed: no poll is sent before it is accepted (settleInbox). The
 // message text is never logged.
 func (r *Runner) ackInbox(sessionID, msgID, result, reason string) {
-	var err error
-	for try := 0; try < inboxAckTries; try++ {
-		if try > 0 {
-			time.Sleep(r.inboxTm.ackRetry)
+	r.queueAck(sessionID, msgID, result, reason)
+	r.flushAcks(inboxAckTries)
+}
+
+// flushAcks sends the owed acks in order, trying each up to tries times; true when none is owed.
+func (r *Runner) flushAcks(tries int) bool {
+	s := &r.inboxS
+	s.flush.Lock()
+	defer s.flush.Unlock()
+	for {
+		s.mu.Lock()
+		if len(s.acks) == 0 {
+			s.mu.Unlock()
+			return true
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), inboxAckTimeout)
-		err = r.inbox.Ack(ctx, sessionID, msgID, result, reason)
-		cancel()
-		if err == nil || errors.Is(err, inbox.ErrNotFound) || errors.Is(err, inbox.ErrForbidden) {
-			break
+		a := s.acks[0]
+		s.mu.Unlock()
+		var err error
+		for try := 0; try < tries; try++ {
+			if try > 0 {
+				time.Sleep(r.inboxTm.ackRetry)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), inboxAckTimeout)
+			err = r.inbox.Ack(ctx, a.session, a.id, a.result, a.reason)
+			cancel()
+			if err == nil || errors.Is(err, inbox.ErrNotFound) || errors.Is(err, inbox.ErrForbidden) {
+				break
+			}
 		}
+		if err != nil && !errors.Is(err, inbox.ErrNotFound) && !errors.Is(err, inbox.ErrForbidden) {
+			slog.Warn("inbox ack failed", "session", a.session, "message", a.id, "result", a.result, "error", err)
+			return false
+		}
+		s.mu.Lock()
+		s.acks = s.acks[1:]
+		s.mu.Unlock()
+		if err != nil {
+			slog.Warn("inbox ack dropped", "session", a.session, "message", a.id, "error", err)
+			continue
+		}
+		slog.Info("inbox message handled", "session", a.session, "message", a.id, "result", a.result, "reason", a.reason)
 	}
-	if err != nil {
-		slog.Warn("inbox ack failed", "session", sessionID, "message", msgID, "result", result, "error", err)
-		return
-	}
-	slog.Info("inbox message handled", "session", sessionID, "message", msgID, "result", result, "reason", reason)
 }
