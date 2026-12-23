@@ -572,7 +572,7 @@ func (r *Runner) Deliver(text string, lane session.Lane) (session.Delivery, erro
 	pending, sess := r.pend != nil || r.parked != nil, r.sess
 	r.mu.Unlock()
 	if !pending {
-		if rec, _ := loadPending(r.cfg.StateDir, r.cfg.MaxEventBytes); rec != nil {
+		if rec, _ := loadPending(r.cfg.StateDir, r.cfg.MaxEventBytes); rec != nil && !rec.Resuming { // a resuming record was answered: its turn is running
 			pending = true
 		}
 	}

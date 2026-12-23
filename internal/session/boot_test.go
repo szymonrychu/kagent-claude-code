@@ -109,6 +109,9 @@ func TestBootTimeoutRelaunchesOnceThenDies(t *testing.T) {
 	if h.sess.State() != StateDead {
 		t.Fatalf("state = %s", h.sess.State())
 	}
+	for deadline := time.Now().Add(5 * time.Second); len(h.launches()) < 2 && time.Now().Before(deadline); { // the fake logs its start once it runs
+		time.Sleep(20 * time.Millisecond)
+	}
 	if n := len(h.launches()); n != 2 {
 		t.Fatalf("launches = %d, want 2", n)
 	}

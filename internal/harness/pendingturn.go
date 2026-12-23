@@ -182,7 +182,7 @@ func (p *pendingTurn) Resume(ctx context.Context, response runtime.InputResponse
 		approved = d.Approved
 	}
 	behavior, updated, reason := p.rec.hookDecision(response)
-	if d, ok := response.(*runtime.ApprovalDecision); ok && d.Approved { // the call may run now: a restart from here on must not replay it
+	{ // the answer goes to Claude now (approved, denied or typed): a restart from here on cannot know what it did
 		rec := p.rec
 		rec.Resuming = true
 		if err := savePending(r.cfg.StateDir, r.cfg.MaxEventBytes, &rec); err != nil {

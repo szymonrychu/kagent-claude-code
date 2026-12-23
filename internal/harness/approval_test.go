@@ -756,3 +756,61 @@ func TestHookArrivingDuringCancelInterruptLeavesNothingPending(t *testing.T) {
 		t.Fatalf("the next Run must work: %+v %v", out, err)
 	}
 }
+
+// midTurnSink inspects the harness while a resumed turn is still running.
+type midTurnSink struct {
+	*recSink
+	onResult func()
+}
+
+func (s *midTurnSink) ToolResult(e runtime.ToolResult) error {
+	if s.onResult != nil {
+		s.onResult()
+	}
+	return s.recSink.ToolResult(e)
+}
+
+func TestAnswerHandedToALiveHookMarksTheRecordResuming(t *testing.T) {
+	cases := map[string]struct {
+		scenario string
+		prompt   string
+		answer   func(runtime.PendingTurn) runtime.InputResponse
+	}{
+		"denial": {dangerScenario, "kick it", func(p runtime.PendingTurn) runtime.InputResponse {
+			return &runtime.ApprovalDecision{ID: p.Request().(*runtime.ApprovalRequest).ID, RejectionReason: "no"}
+		}},
+		"answer": {askScenario, "ask me", func(p runtime.PendingTurn) runtime.InputResponse {
+			return &runtime.AskUserResponse{ID: p.Request().(*runtime.AskUserRequest).ID, Answers: [][]string{{"blue"}, {"s"}}}
+		}},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			g := newRig(t, scenario(c.scenario))
+			p := runToPending(t, g, c.prompt, &recSink{})
+			var midTurn []byte
+			var deliverErr error
+			sink := &midTurnSink{recSink: &recSink{}}
+			sink.onResult = func() { // the turn is still running: the owner's answer is with Claude
+				midTurn, _ = os.ReadFile(g.pendingFile())
+				_, deliverErr = g.r.Deliver("more", session.LaneRegular)
+			}
+			if out, err := p.Resume(testCtx(t), c.answer(p), sink); err != nil || out.Pending != nil || out.Failure != nil {
+				t.Fatalf("resume: %+v %v", out, err)
+			}
+			if !bytes.Contains(midTurn, []byte(`"resuming":true`)) {
+				t.Fatalf("record during the resumed turn = %s", midTurn)
+			}
+			if errors.Is(deliverErr, ErrApprovalPending) {
+				t.Fatalf("Deliver after the answer: %v", deliverErr)
+			}
+			// A restart before the turn ended finds only that record.
+			if err := os.WriteFile(g.pendingFile(), midTurn, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			g.restart()
+			if _, _, rp, err := g.r.RestorePending(); !errors.Is(err, runtime.ErrSessionAbandoned) || rp != nil {
+				t.Fatalf("%v %v", rp, err)
+			}
+		})
+	}
+}

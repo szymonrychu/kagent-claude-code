@@ -35,7 +35,7 @@ func fastTimings() session.Timings {
 	return session.Timings{
 		Poll: 20 * time.Millisecond, DialogDelay: 20 * time.Millisecond, KeyGap: 40 * time.Millisecond,
 		MinBoot: 250 * time.Millisecond, IdleReady: 400 * time.Millisecond, BootTimeout: 5 * time.Second,
-		SubmitDelay: 40 * time.Millisecond, ClearGap: 20 * time.Millisecond, EscSpacing: 100 * time.Millisecond,
+		SubmitDelay: 250 * time.Millisecond, ClearGap: 20 * time.Millisecond, EscSpacing: 100 * time.Millisecond,
 		InterruptSettle: 500 * time.Millisecond, TurnMax: time.Minute, TranscriptPoll: 20 * time.Millisecond,
 		KillGrace: 500 * time.Millisecond,
 	}
