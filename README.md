@@ -129,14 +129,37 @@ turn end an ack never holds the turn up: it is retried in the background and bef
 and the next poller waits for it only until its own turn ends. Failed polls back off from 1s to
 30s. Message text is never logged. Unset the variable and nothing is polled.
 
-No credential is sent: the Substrate egress gateway injects the agent's actorJwt as the
-`Authorization` bearer for the origin. Example policy, adjust to your EgressPolicy schema:
+The harness always sends the placeholder `Authorization: Bearer kagent-credential-injected` on
+poll and ack, and the Substrate egress gateway replaces it with the session's actorJwt. The
+gateway only replaces a header the request sends. Policy (kagent v1.0.2):
 
 ```yaml
-credentials:
-  - type: actorJwt
-    audiences: [any-agents, kagent-agent-info]
-    origin: http://any-agents-server.any-agents.svc.cluster.local:8085
+apiVersion: api.kagent.dev/v1alpha3
+kind: EgressPolicy
+metadata:
+  name: any-agents-inbox
+  namespace: agents
+spec:
+  destinations:
+  - origin: http://any-agents-server.any-agents.svc.cluster.local:8085
+    authentication:
+      header: Authorization
+      prefix: "Bearer "
+      actorJwt:
+        audiences: [any-agents]
+        expirationSeconds: 900
+```
+
+kagent applies an EgressPolicy only to Agents in its namespace that list it, so the Agent must
+reference `any-agents-inbox` in `egressPolicyRefs`, and the Harness must set the URL (the rest of
+the Agent and Harness is as in the example under Use):
+
+```yaml
+# Harness spec.env, next to CLAUDE_CODE_OAUTH_TOKEN
+- {name: ANY_AGENTS_INBOX_URL, value: "http://any-agents-server.any-agents.svc.cluster.local:8085"}
+---
+# Agent spec
+egressPolicyRefs: [{name: claude-oauth}, {name: any-agents-inbox}]
 ```
 
 any-agents answers 404 when the caller is not the session's agent actor and 403 when it is not

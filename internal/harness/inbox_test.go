@@ -179,9 +179,14 @@ func TestInboxMessageIsDeliveredDuringTheTurn(t *testing.T) {
 	if g.typed("\x1b[13;5u") {
 		t.Fatal("regular lane must not use Ctrl+Enter")
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.auth) == 0 {
+		t.Fatal("no request reached any-agents")
+	}
 	for _, a := range f.auth {
-		if a != "" {
-			t.Fatalf("a credential was sent: %q", a)
+		if a != inbox.PlaceholderAuthorization {
+			t.Fatalf("Authorization %q, want the placeholder", a)
 		}
 	}
 }

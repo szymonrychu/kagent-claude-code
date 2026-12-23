@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.3.1 - 2026-12-23
+
+### Fixed
+
+- The inbox client now always sends the placeholder `Authorization: Bearer
+  kagent-credential-injected` on poll and ack. kagent's EgressPolicy gateway only replaces a
+  header the request sends with the session's actorJwt; without it nothing was injected and
+  any-agents answered 404/403.
+
 ## v0.3.0 - 2026-12-23
 
 Mid-turn messages (S-90, T-724).

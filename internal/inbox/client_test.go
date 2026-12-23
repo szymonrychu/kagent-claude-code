@@ -28,8 +28,8 @@ func TestPollShapeAndMessages(t *testing.T) {
 	if gotMethod != "POST" || gotPath != "/api/v1/sessions/ctx 1/inbox/poll" || gotBody["wait"] != "25s" {
 		t.Fatalf("request %s %s %v", gotMethod, gotPath, gotBody)
 	}
-	if gotAuth != "" {
-		t.Fatalf("no credential must be sent, got %q", gotAuth)
+	if gotAuth != "Bearer kagent-credential-injected" {
+		t.Fatalf("poll must send the placeholder Authorization, got %q", gotAuth)
 	}
 	if len(msgs) != 2 || msgs[0].ID != "m1" || msgs[0].Text != "hi" || msgs[0].Lane != "interrupt" || msgs[1].ID != "m2" {
 		t.Fatalf("messages %+v", msgs)
@@ -52,10 +52,10 @@ func TestPollCapsWait(t *testing.T) {
 }
 
 func TestAckShape(t *testing.T) {
-	var gotPath string
+	var gotPath, gotAuth string
 	var gotBody map[string]string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath = r.URL.EscapedPath()
+		gotPath, gotAuth = r.URL.EscapedPath(), r.Header.Get("Authorization")
 		_ = json.NewDecoder(r.Body).Decode(&gotBody)
 		_, _ = io.WriteString(w, `{"id":"m1","state":"queued","reason":"approval_pending"}`)
 	}))
@@ -66,6 +66,9 @@ func TestAckShape(t *testing.T) {
 	}
 	if gotPath != "/api/v1/sessions/s1/inbox/m1/ack" || gotBody["result"] != "refused" || gotBody["reason"] != "approval_pending" {
 		t.Fatalf("request %s %v", gotPath, gotBody)
+	}
+	if gotAuth != PlaceholderAuthorization {
+		t.Fatalf("ack must send the placeholder Authorization, got %q", gotAuth)
 	}
 }
 

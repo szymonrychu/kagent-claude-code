@@ -1,8 +1,10 @@
 // Package inbox is the client of any-agents' session inbox: messages sent to the agent's own
 // session are long-polled and acknowledged one by one.
 //
-// The client sends no credential: the Substrate egress gateway injects the agent's actorJwt as an
-// Authorization bearer for the configured origin (EgressPolicy).
+// Every request carries the placeholder Authorization header (PlaceholderAuthorization): the
+// Substrate egress gateway replaces the value of a header the request sends with the agent's
+// actorJwt for the configured origin (EgressPolicy), so the real credential never reaches the
+// harness.
 package inbox
 
 import (
@@ -20,6 +22,11 @@ import (
 
 // MaxWait is the longest long-poll any-agents accepts.
 const MaxWait = 30 * time.Second
+
+// PlaceholderAuthorization is the Authorization value kagent's own MCP path sends. An EgressPolicy
+// "authentication replaces a placeholder header at the gateway": the request must send the header
+// or nothing is injected and any-agents answers 404/403.
+const PlaceholderAuthorization = "Bearer kagent-credential-injected"
 
 // Ack results.
 const (
@@ -100,6 +107,7 @@ func (c *Client) post(ctx context.Context, path string, body, out any) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", PlaceholderAuthorization)
 	resp, err := c.client.Do(req)
 	if err != nil {
 		return redactURL(err)

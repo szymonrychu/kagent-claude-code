@@ -89,8 +89,9 @@
   channel semaphore (`inboxState.flush`) that `settleInbox` waits on with its ctx, so a slow
   background ack never holds a turn end. `followOn` holds a NewTurn event whose message is still
   being typed (`r.typing`>0, `claimRead`) until `deliverInto` records it.
-- 2026-12-23 The inbox client sends no credential: the egress gateway injects the actorJwt for the
-  origin. Not verified against a live gateway.
+- 2026-12-23 The egress gateway replaces only a header the request sends (kagent v1.0.2
+  EgressPolicy authentication), so the inbox client always sends the placeholder `Authorization:
+  Bearer kagent-credential-injected`. Not verified against a live gateway.
 - 2026-12-23 One A2A turn per message: when Claude runs a message the poller typed as a turn of its
   own (typed after the last tool step; `message_delivered` with NewTurn), `consume` stays in the
   same Run/Resume and streams that follow-on turn too, with the poller running. It returns the last
