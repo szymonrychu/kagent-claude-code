@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/szymonrychu/kagent-claude-code/internal/hooks"
+	"github.com/szymonrychu/kagent-claude-code/internal/inbox"
 	"github.com/szymonrychu/kagent-claude-code/internal/redact"
 	"github.com/szymonrychu/kagent-claude-code/internal/session"
 	"github.com/szymonrychu/kagent-claude-code/internal/settings"
@@ -75,6 +76,11 @@ type RunnerConfig struct {
 	// ToolCallWait bounds how long a gated call waits for its ToolCall event to be published
 	// before the turn parks (default 1s).
 	ToolCallWait time.Duration
+	// InboxURL is the any-agents server (ANY_AGENTS_INBOX_URL); empty switches mid-turn messages off.
+	InboxURL string
+	// InboxAuthorization is an optional placeholder Authorization header for the inbox calls; the
+	// egress gateway normally injects the credential, so it is empty.
+	InboxAuthorization string
 }
 
 // Runner drives one interactive Claude Code session for the Actor's turns. It implements
@@ -108,6 +114,8 @@ type Runner struct {
 	toolNames map[string]string
 	declined  map[string]bool // tool ids the decider denied: their results are declined
 	closeOnce sync.Once
+	inbox     *inbox.Client // nil: mid-turn messages are off
+	inboxTm   inboxTimings
 }
 
 type pendingIdentity struct {
@@ -176,6 +184,10 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	r := &Runner{
 		cfg: cfg, hooks: srv, redactor: redact.FromEnv(cfg.Env), protected: map[string]bool{},
 		evWake: make(chan struct{}, 1), pendCh: make(chan *livePending, 1), toolNames: map[string]string{}, declined: map[string]bool{},
+	}
+	if cfg.InboxURL != "" {
+		r.inbox = inbox.New(inbox.Config{BaseURL: cfg.InboxURL, Authorization: cfg.InboxAuthorization})
+		r.inboxTm = defaultInboxTimings()
 	}
 	for _, name := range cfg.ProtectedMCP {
 		r.protected[name] = true
@@ -298,7 +310,8 @@ func (r *Runner) Run(ctx context.Context, t runtime.Turn, sink runtime.EventSink
 // one matching call through (a restored approval).
 func (r *Runner) drive(ctx context.Context, sink runtime.EventSink, sessionID, prompt string, replay *replayAllow) (out runtime.Outcome, _ error) {
 	r.setActive(true)
-	defer func() { r.endActive(out.Pending != nil) }()
+	stopInbox := r.startInbox(r.contextID())
+	defer func() { stopInbox(); r.endActive(out.Pending != nil) }()
 	sess, id, booted, err := r.ensureSession(ctx, sessionID)
 	if err != nil {
 		return runtime.Outcome{}, &startError{err: err}
@@ -342,6 +355,12 @@ func (r *Runner) setTask(id pendingIdentity) {
 	r.mu.Lock()
 	r.task = id
 	r.mu.Unlock()
+}
+
+func (r *Runner) contextID() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.task.contextID
 }
 
 func (r *Runner) hasPending() bool {

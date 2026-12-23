@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.3.0 - 2026-12-23
+
+Mid-turn messages (S-90, T-724).
+
+### Added
+
+- `internal/inbox` and a per-turn poller in the Runner: with `ANY_AGENTS_INBOX_URL` set, messages
+  sent to the session through any-agents are long-polled while a turn runs, typed into the live
+  turn with `Runner.Deliver` (regular or interrupt lane) and acked `delivered` or `refused`
+  (`approval_pending`, `dialog_open`, `turn_ended`, ...). No credential is sent; the egress gateway
+  injects the actorJwt.
+
 ## v0.2.0 - 2026-12-22
 
 PTY harness for kagent's built-in Claude seam (S-90). Breaking: this replaces the BYO 0.1.0 agent.

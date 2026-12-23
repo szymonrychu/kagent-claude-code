@@ -264,7 +264,8 @@ func (p *pendingTurn) resumeLive(ctx context.Context, sink runtime.EventSink, ap
 	}
 	r.mu.Unlock()
 	r.setActive(true)
-	defer func() { r.endActive(out.Pending != nil) }()
+	stopInbox := r.startInbox(r.contextID())
+	defer func() { stopInbox(); r.endActive(out.Pending != nil) }()
 	r.noteDecision(p.live.toolID, d)
 	p.live.answer <- d
 	out, err = r.consume(ctx, sink, sess, p.turnID)

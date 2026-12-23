@@ -99,9 +99,38 @@ Actor with a fresh state directory.
 
 ### Lanes
 
-`Runner.Deliver(text, lane)` is the seam for messages sent into a running turn (the transport is a
-later task). The regular lane is Enter (Claude takes it at the next tool boundary), the interrupt
+`Runner.Deliver(text, lane)` is the seam for messages sent into a running turn (the transport is the
+inbox poller below). The regular lane is Enter (Claude takes it at the next tool boundary), the interrupt
 lane is Ctrl+Enter (now). Delivery is refused while an approval is pending.
+
+### Mid-turn messages
+
+With `ANY_AGENTS_INBOX_URL` set (for example
+`http://any-agents-server.any-agents.svc.cluster.local:8085`) the harness long-polls the
+any-agents inbox of the session while a turn runs. The session id is the A2A contextId of the
+turn. Each claimed message is typed into the live turn through `Runner.Deliver` (lane `interrupt`
+is Ctrl+Enter, anything else Enter) and then acked `delivered`. A message that cannot be typed is
+acked `refused` with a short reason (`approval_pending`, `dialog_open`, `no_session`,
+`session_dead`, `turn_ended`, ...), and any-agents queues it for later. Every claimed message is
+acked before the next poll. Polling runs only while a turn is active: it stops when the turn ends
+or parks for an approval, and starts again with the next turn or resume. Failed polls back off
+from 1s to 30s. Message text and credentials are never logged. Unset the variable and nothing is
+polled.
+
+The harness sends no credential: the Substrate egress gateway injects the agent's actorJwt as the
+`Authorization` bearer for the origin (the placeholder `Bearer kagent-credential-injected` is only
+needed by a gateway that replaces an existing header; `RunnerConfig.InboxAuthorization` sets it,
+off by default). Example policy, adjust to your EgressPolicy schema:
+
+```yaml
+credentials:
+  - type: actorJwt
+    audiences: [any-agents, kagent-agent-info]
+    origin: http://any-agents-server.any-agents.svc.cluster.local:8085
+```
+
+any-agents answers 404 when the caller is not the session's agent actor and 403 when it is not
+an agent; the poller then retries only every 30s.
 
 ## Layout
 
@@ -109,6 +138,7 @@ lane is Ctrl+Enter (now). Delivery is refused while an approval is pending.
 |------|------|
 | `cmd/kagent-claude` | fork of kagent's harness main (bootstrap, agent card, telemetry, A2A app) |
 | `internal/harness` | executor, adapter (materialized files, env) and the PTY `Runner` with approvals |
+| `internal/inbox` | any-agents session inbox client (poll, ack) |
 | `internal/pty`, `session`, `hooks`, `settings`, `transcript`, `redact` | PTY core (S-90 PR 4) |
 | `internal/testing/fakeclaude` | scripted fake claude TUI for the tests |
 | `image/` | OAuth entrypoint, managed settings (static, checked against `settings.RenderManaged`), mise config |
