@@ -1,0 +1,5 @@
+[settings]
+trusted_config_paths = ["/data/workspace"]
+
+[settings.python]
+compile = false

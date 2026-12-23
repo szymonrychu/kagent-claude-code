@@ -1,0 +1,13 @@
+kagent-claude-code
+
+This product includes code derived from kagent (https://github.com/kagent-dev/kagent),
+Copyright kagent-dev authors, licensed under the Apache License, Version 2.0
+(http://www.apache.org/licenses/LICENSE-2.0), at tag v1.0.2.
+
+Derived files carry a header naming the upstream path:
+
+  internal/harness/adapter.go    from go/harness/claude/internal/adapter/adapter.go
+  internal/harness/executor.go   from go/harness/claude/executor/executor.go
+  internal/harness/pending.go    from go/harness/claude/internal/driver/deferred.go
+  internal/harness/private.go    from go/harness/internal/utils/utils.go
+  cmd/kagent-claude/main.go      from go/harness/claude/cmd/main.go

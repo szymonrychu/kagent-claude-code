@@ -230,3 +230,38 @@ func TestCloseCancelsBlockedDecisions(t *testing.T) {
 		t.Fatal("Close did not return")
 	}
 }
+
+func TestAllowCarriesUpdatedInput(t *testing.T) {
+	s := newServer(t)
+	s.SetDecider(func(context.Context, Payload) (Decision, error) {
+		return Decision{Behavior: Allow, UpdatedInput: map[string]any{"answers": map[string]any{"q": "a, b"}}}, nil
+	})
+	_, b := post(t, s.URL(PreToolUse), "tok-123", `{"tool_name":"AskUserQuestion"}`)
+	var doc struct {
+		Out struct {
+			Decision string         `json:"permissionDecision"`
+			Updated  map[string]any `json:"updatedInput"`
+		} `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal([]byte(b), &doc); err != nil {
+		t.Fatal(err)
+	}
+	answers, _ := doc.Out.Updated["answers"].(map[string]any)
+	if doc.Out.Decision != "allow" || answers["q"] != "a, b" {
+		t.Fatalf("body %s", b)
+	}
+}
+
+func TestOversizedPreToolUseIsDeniedNot413(t *testing.T) {
+	s := newServer(t)
+	s.SetMaxBody(1024)
+	s.SetDecider(func(context.Context, Payload) (Decision, error) { return Decision{Behavior: Allow}, nil })
+	big := `{"tool_name":"mcp__x__y","tool_input":{"a":"` + strings.Repeat("a", 2048) + `"}}`
+	code, body := post(t, s.URL(PreToolUse), "tok-123", big)
+	if code != http.StatusOK || decisionOf(t, body)["permissionDecision"] != "deny" {
+		t.Fatalf("status %d body %q", code, body)
+	}
+	if code, _ := post(t, s.URL(UserPromptSubmit), "tok-123", big); code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("other events keep 413, got %d", code)
+	}
+}

@@ -1,2 +1,0 @@
-{"type":"assistant","error":"rate_limit","message":{"content":[{"type":"text","text":"limit hit"}]},"session_id":"sess-1"}
-{"type":"result","subtype":"success","is_error":false,"result":"limit hit","session_id":"sess-1"}

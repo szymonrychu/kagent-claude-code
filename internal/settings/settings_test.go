@@ -2,6 +2,7 @@ package settings
 
 import (
 	"encoding/json"
+	"flag"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -198,5 +199,30 @@ func TestSeedClaudeJSONRejectsCorruptFile(t *testing.T) {
 	}
 	if err := SeedClaudeJSON(cfg, t.TempDir(), ""); err == nil {
 		t.Fatal("expected an error for a non-object file")
+	}
+}
+
+var updateManaged = flag.Bool("update-managed", false, "rewrite image/managed-settings.json")
+
+// TestImageManagedSettingsMatchRender keeps the static file the image installs in step with
+// RenderManaged; run with -update-managed after changing the deny list or the renderer.
+func TestImageManagedSettingsMatchRender(t *testing.T) {
+	want, err := RenderManaged([]string{"RemoteTrigger", "WebFetch", "WebSearch"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = append(want, '\n')
+	path := filepath.Join("..", "..", "image", "managed-settings.json")
+	if *updateManaged {
+		if err := os.WriteFile(path, want, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(want) {
+		t.Fatalf("%s is stale, run: go test ./internal/settings -run ImageManaged -update-managed\n got: %s\nwant: %s", path, got, want)
 	}
 }

@@ -88,7 +88,7 @@ func TestDialogRefusesDelivery(t *testing.T) {
 }
 
 func TestMessageLeftAtTurnEndRunsAsANewTurn(t *testing.T) {
-	h := newHarness(t, scenario("", turnOf("quiet", false, 0, `{"sleep": 0.5}`, `{"text": "the end"}`)))
+	h := newHarness(t, scenario("", turnOf("quiet", false, 0, `{"sleep": 3}`, `{"text": "the end"}`)))
 	h.start()
 	turnID := h.submit("a quiet one")
 	h.wait("turn started", ofType(EventTurnStarted))

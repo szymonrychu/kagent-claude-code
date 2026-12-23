@@ -109,6 +109,9 @@ func TestBootTimeoutRelaunchesOnceThenDies(t *testing.T) {
 	if h.sess.State() != StateDead {
 		t.Fatalf("state = %s", h.sess.State())
 	}
+	for deadline := time.Now().Add(5 * time.Second); len(h.launches()) < 2 && time.Now().Before(deadline); { // the fake logs its start once it runs
+		time.Sleep(20 * time.Millisecond)
+	}
 	if n := len(h.launches()); n != 2 {
 		t.Fatalf("launches = %d, want 2", n)
 	}
@@ -137,5 +140,19 @@ func TestSubmitBeforeStartIsRejected(t *testing.T) {
 	h := newHarness(t, scenario(""))
 	if _, err := h.sess.Submit("hello"); !errors.Is(err, ErrNotReady) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestNotReadyBeforeAnyOutput(t *testing.T) {
+	// A slow process start is silent; quiet alone must not mean ready, or input reaches claude
+	// before it reads its terminal.
+	h := newHarness(t, scenario(`{"min_seconds": 0.1, "start_delay_seconds": 0.8}`), func(c *Config) {
+		c.Timings.IdleReady = 100 * time.Millisecond
+		c.Timings.MinBoot = 50 * time.Millisecond
+	})
+	start := time.Now()
+	h.start()
+	if d := time.Since(start); d < 700*time.Millisecond {
+		t.Fatalf("ready after %v, before claude printed anything", d)
 	}
 }

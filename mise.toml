@@ -29,5 +29,5 @@ description = "Format Go sources"
 run = "golangci-lint fmt ./..."
 
 [tasks.build]
-description = "Build the kagent-claude-code binary into dist/"
-run = "go build -o dist/kagent-claude-code ./cmd/kagent-claude-code"
+description = "Build the kagent-claude binary into dist/"
+run = "go build -o dist/kagent-claude ./cmd/kagent-claude"

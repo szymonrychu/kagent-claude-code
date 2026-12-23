@@ -36,15 +36,18 @@ type HookTarget interface {
 	Token() string
 }
 
-// Render returns the --settings JSON.
-func Render(t HookTarget) ([]byte, error) {
+// Render returns the --settings JSON with the default PreToolUse timeout.
+func Render(t HookTarget) ([]byte, error) { return RenderTimeout(t, PreToolUseTimeoutSeconds) }
+
+// RenderTimeout returns the --settings JSON with preToolUseSeconds as the PreToolUse hook timeout.
+func RenderTimeout(t HookTarget, preToolUseSeconds int) ([]byte, error) {
 	env := pinnedEnv()
 	env["CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY"] = "1"
 	events := map[string]any{}
 	for _, event := range hooks.Events {
 		timeout := HookTimeoutSeconds
 		if event == hooks.PreToolUse {
-			timeout = PreToolUseTimeoutSeconds
+			timeout = preToolUseSeconds
 		}
 		events[event] = []any{map[string]any{
 			"matcher": "",
@@ -82,8 +85,11 @@ func RenderManaged(deny []string) ([]byte, error) {
 }
 
 // Write renders the settings into path (mode 0600: it holds the hook token).
-func Write(path string, t HookTarget) error {
-	raw, err := Render(t)
+func Write(path string, t HookTarget) error { return WriteTimeout(path, t, PreToolUseTimeoutSeconds) }
+
+// WriteTimeout is Write with a PreToolUse hook timeout.
+func WriteTimeout(path string, t HookTarget, preToolUseSeconds int) error {
+	raw, err := RenderTimeout(t, preToolUseSeconds)
 	if err != nil {
 		return err
 	}
