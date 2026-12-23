@@ -20,7 +20,7 @@ const (
 	inboxAckTimeout = 5 * time.Second
 	inboxAckTries   = 3
 	inboxPollSlack  = 10 * time.Second // a poll that outlives its wait by this is abandoned
-	followOnWait    = 10 * time.Second // how long a typed message may take to start as a follow-on turn
+	followOnWait    = 10 * time.Second // how long a typed message may take to start its own turn
 	maxFollowOn     = 8                // follow-on turns one A2A turn may run
 )
 
@@ -103,7 +103,8 @@ func (r *Runner) pollInbox(ctx context.Context, session string) {
 }
 
 // pollOnce long-polls on a context of its own, so the server never claims a message for a request
-// that was canceled half way. When ctx ends first the poll is handed to abandonPoll and ok is false.
+// that was canceled half way. When ctx ends first the poll is handed to abandonPoll and ok is
+// false.
 func (r *Runner) pollOnce(ctx context.Context, session string, wait time.Duration) (res pollResult, ok bool) {
 	pctx, cancel := context.WithTimeout(context.Background(), wait+inboxPollSlack)
 	ch := make(chan pollResult, 1)

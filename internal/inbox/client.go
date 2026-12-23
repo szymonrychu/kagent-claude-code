@@ -47,7 +47,8 @@ type Message struct {
 
 // Config describes a Client.
 type Config struct {
-	// BaseURL is the any-agents server, e.g. http://any-agents-server.any-agents.svc.cluster.local:8085.
+	// BaseURL is the any-agents server, e.g.
+	// http://any-agents-server.any-agents.svc.cluster.local:8085.
 	BaseURL string
 	// HTTP overrides the http.Client (tests).
 	HTTP *http.Client

@@ -115,8 +115,11 @@ type Runner struct {
 	inboxTm   inboxTimings
 	inboxS    inboxState
 	typing    int                 // deliverInto calls in flight: their message is not in typed yet
-	typed     map[string]bool     // messages the poller typed that the transcript has not shown yet (true), or shown before the poller noted them (false)
 	tap       func(session.Event) // tests: sees every session event
+
+	// typed holds the messages the poller typed that the transcript has not shown yet (true), or
+	// shown before the poller noted them (false).
+	typed map[string]bool
 }
 
 type pendingIdentity struct {
@@ -482,7 +485,8 @@ func (r *Runner) followOn(ctx context.Context, sess *session.Session) (string, b
 	timer := time.NewTimer(followOnWait)
 	defer timer.Stop()
 	dead := sess.Done()
-	held := map[string]string{} // NewTurn events of messages whose typing is still being recorded: id -> turn
+	// NewTurn events of messages whose typing is still being recorded: id -> turn.
+	held := map[string]string{}
 	for {
 		for {
 			ev, ok := r.pop()
@@ -507,7 +511,8 @@ func (r *Runner) followOn(ctx context.Context, sess *session.Session) (string, b
 				r.noteRead(ev.MessageID)
 			}
 		}
-		for id, turn := range held { // deliverInto has recorded it by now, or it was not the poller's
+		// deliverInto has recorded it by now, or it was not the poller's.
+		for id, turn := range held {
 			typed, hold := r.claimRead(id)
 			if typed {
 				r.setTurn(turn)

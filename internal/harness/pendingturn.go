@@ -268,7 +268,8 @@ func (p *pendingTurn) resumeLive(ctx context.Context, sink runtime.EventSink, ap
 	defer func() { stopInbox(); r.endActive(out.Pending != nil) }()
 	r.noteDecision(p.live.toolID, d)
 	r.mu.Lock()
-	r.turnID = p.turnID // typed is kept: the resumed turn reads what the poller typed before the park
+	// typed is kept: the resumed turn reads what the poller typed before the park.
+	r.turnID = p.turnID
 	r.mu.Unlock()
 	p.live.answer <- d
 	stopInbox = r.startInbox(r.contextID()) // the answered turn runs again: it takes messages
