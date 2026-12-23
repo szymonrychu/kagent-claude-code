@@ -170,22 +170,16 @@ func TestSendPromptGuardRefusedBeforePasteWritesNothing(t *testing.T) {
 
 func TestEscapeKeepsSpacing(t *testing.T) {
 	e := newEcho(t, Options{EscSpacing: 200 * time.Millisecond})
+	var returned []time.Time // Escape blocks until the spacing passed: its own returns are the clock
 	for i := 0; i < 2; i++ {
 		if ok, err := e.proc.Escape(nil); err != nil || !ok {
 			t.Fatalf("ok=%v err=%v", ok, err)
 		}
+		returned = append(returned, time.Now())
 	}
 	waitFor(t, "two escapes", func() bool { return bytes.Count(e.all(), []byte("\x1b")) == 2 })
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	var times []time.Time
-	for _, c := range e.got {
-		if bytes.Contains(c.data, []byte("\x1b")) {
-			times = append(times, c.at)
-		}
-	}
-	if len(times) != 2 || times[1].Sub(times[0]) < 150*time.Millisecond {
-		t.Fatalf("escape times %v", times)
+	if gap := returned[1].Sub(returned[0]); gap < 190*time.Millisecond {
+		t.Fatalf("escapes %v apart, want at least the spacing", gap)
 	}
 }
 

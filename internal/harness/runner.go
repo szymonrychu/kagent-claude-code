@@ -95,6 +95,7 @@ type Runner struct {
 	evWake    chan struct{}
 	closed    bool
 	active    bool
+	aborting  int          // abortTurn calls in flight: hooks arriving now are refused
 	pend      *livePending // a hook request waits for the owner
 	parked    *pendingTurn // the live PendingTurn handed to the executor
 	restored  *pendingTurn // the PendingTurn rebuilt from disk
@@ -295,9 +296,9 @@ func (r *Runner) Run(ctx context.Context, t runtime.Turn, sink runtime.EventSink
 
 // drive boots the session when needed, types prompt and consumes the turn. replay, when set, lets
 // one matching call through (a restored approval).
-func (r *Runner) drive(ctx context.Context, sink runtime.EventSink, sessionID, prompt string, replay *replayAllow) (runtime.Outcome, error) {
+func (r *Runner) drive(ctx context.Context, sink runtime.EventSink, sessionID, prompt string, replay *replayAllow) (out runtime.Outcome, _ error) {
 	r.setActive(true)
-	defer r.setActive(false)
+	defer func() { r.endActive(out.Pending != nil) }()
 	sess, id, booted, err := r.ensureSession(ctx, sessionID)
 	if err != nil {
 		return runtime.Outcome{}, &startError{err: err}
@@ -320,6 +321,15 @@ func (r *Runner) drive(ctx context.Context, sink runtime.EventSink, sessionID, p
 	r.turnID = turnID
 	r.mu.Unlock()
 	return r.consume(ctx, sink, sess, turnID)
+}
+
+// endActive ends the active window. Unless the turn parks, a hook that slipped in since consume
+// stopped reading is denied, so no approval stays pending without a reader.
+func (r *Runner) endActive(parked bool) {
+	r.setActive(false)
+	if !parked {
+		r.dropPending()
+	}
 }
 
 func (r *Runner) setActive(v bool) {
@@ -499,6 +509,15 @@ func (r *Runner) cancelTurn(sess *session.Session, sink runtime.ModelCallSink, t
 // abortTurn denies a waiting hook, interrupts the turn, waits for it to end and reports the
 // model usage seen meanwhile.
 func (r *Runner) abortTurn(sess *session.Session, sink runtime.ModelCallSink, turnID string) error {
+	r.mu.Lock()
+	r.aborting++
+	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		r.aborting--
+		r.mu.Unlock()
+		r.dropPending() // a hook that arrived during the interrupt wait has no reader
+	}()
 	r.dropPending()
 	ctx, cancel := context.WithTimeout(context.Background(), max(interruptWait, r.cfg.InterruptGrace))
 	defer cancel()

@@ -108,7 +108,7 @@ lane is Ctrl+Enter (now). Delivery is refused while an approval is pending.
 | `internal/harness` | executor, adapter (materialized files, env) and the PTY `Runner` with approvals |
 | `internal/pty`, `session`, `hooks`, `settings`, `transcript`, `redact` | PTY core (S-90 PR 4) |
 | `internal/testing/fakeclaude` | scripted fake claude TUI for the tests |
-| `image/` | OAuth entrypoint, managed settings (generated), mise config |
+| `image/` | OAuth entrypoint, managed settings (static, checked against `settings.RenderManaged`), mise config |
 
 ## Develop, release, roll back
 

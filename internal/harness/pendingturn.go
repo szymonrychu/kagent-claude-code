@@ -59,6 +59,9 @@ func (r *Runner) decide(ctx context.Context, p hooks.Payload) (hooks.Decision, e
 		return hooks.Decision{}, nil
 	}
 	switch {
+	case r.aborting > 0:
+		r.mu.Unlock()
+		return deny(denyCanceled)
 	case r.pend != nil:
 		r.mu.Unlock()
 		return deny(denyOnePending)
@@ -174,19 +177,9 @@ func (p *pendingTurn) Resume(ctx context.Context, response runtime.InputResponse
 		return runtime.Outcome{}, err
 	}
 	r.setTask(pendingIdentity{taskID: p.rec.TaskID, contextID: p.rec.ContextID, origin: p.rec.Origin})
-	telemetry, observed := sink.(runtime.ToolExecutionSink)
 	approved := false
 	if d, ok := response.(*runtime.ApprovalDecision); ok {
 		approved = d.Approved
-	}
-	// Only a live hook that still waits runs the call under its own tool_use id. A replay
-	// (restored record, hold ended, ask-user) calls again under a new id with its own ToolCall.
-	r.mu.Lock()
-	executing := observed && approved && p.live != nil && !p.live.replay
-	r.mu.Unlock()
-	if executing {
-		server, tool := splitMCPName(p.rec.Tool.Name)
-		telemetry.ToolExecutionStarted(runtime.ToolCall{ID: p.rec.Tool.ID, Name: p.rec.Tool.Name, Arguments: p.rec.Tool.Input, MCPServer: server, MCPTool: tool})
 	}
 	behavior, updated, reason := p.rec.hookDecision(response)
 	if d, ok := response.(*runtime.ApprovalDecision); ok && d.Approved { // the call may run now: a restart from here on must not replay it
@@ -200,7 +193,7 @@ func (p *pendingTurn) Resume(ctx context.Context, response runtime.InputResponse
 	var err error
 	handled := false
 	if p.live != nil {
-		out, handled, err = p.resumeLive(ctx, sink, hooks.Decision{Behavior: hooks.Behavior(behavior), Reason: reason, UpdatedInput: updated})
+		out, handled, err = p.resumeLive(ctx, sink, approved, hooks.Decision{Behavior: hooks.Behavior(behavior), Reason: reason, UpdatedInput: updated})
 	}
 	if !handled {
 		// The hook request is gone (restored record, hold ended, request dropped): type the answer.
@@ -226,9 +219,6 @@ func (p *pendingTurn) Resume(ctx context.Context, response runtime.InputResponse
 	var startErr *startError
 	if !handled && errors.As(err, &startErr) {
 		// The answer reached no live hook and no claude ran: keep the input waiting, like kagent's processStartError handling.
-		if executing {
-			telemetry.ToolExecutionFinished(runtime.ToolResult{ID: p.rec.Tool.ID, Status: runtime.ToolDeclined})
-		}
 		rec := p.rec
 		rec.Resuming = false
 		if serr := savePending(r.cfg.StateDir, r.cfg.MaxEventBytes, &rec); serr != nil {
@@ -249,8 +239,10 @@ func (p *pendingTurn) Resume(ctx context.Context, response runtime.InputResponse
 }
 
 // resumeLive answers the open hook request; handled is false when the request already ended and
-// the answer must be replayed instead.
-func (p *pendingTurn) resumeLive(ctx context.Context, sink runtime.EventSink, d hooks.Decision) (out runtime.Outcome, handled bool, err error) {
+// the answer must be replayed instead. An approved call is announced as started
+// under the lock that takes the request from the hold timer, so a replay
+// flagged in between can never leave a started span without its end.
+func (p *pendingTurn) resumeLive(ctx context.Context, sink runtime.EventSink, approved bool, d hooks.Decision) (out runtime.Outcome, handled bool, err error) {
 	r := p.r
 	r.mu.Lock()
 	if p.live.replay {
@@ -262,9 +254,13 @@ func (p *pendingTurn) resumeLive(ctx context.Context, sink runtime.EventSink, d 
 	if r.pend == p.live {
 		r.pend = nil
 	}
+	if telemetry, ok := sink.(runtime.ToolExecutionSink); ok && approved {
+		server, tool := splitMCPName(p.rec.Tool.Name)
+		telemetry.ToolExecutionStarted(runtime.ToolCall{ID: p.rec.Tool.ID, Name: p.rec.Tool.Name, Arguments: p.rec.Tool.Input, MCPServer: server, MCPTool: tool})
+	}
 	r.mu.Unlock()
 	r.setActive(true)
-	defer r.setActive(false)
+	defer func() { r.endActive(out.Pending != nil) }()
 	r.noteDecision(p.live.toolID, d)
 	p.live.answer <- d
 	if sess == nil {

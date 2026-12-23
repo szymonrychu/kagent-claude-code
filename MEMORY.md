@@ -44,7 +44,9 @@
   lasts until HookTimeout - ApprovalMargin, then the hook is denied (Claude Code runs the tool on
   a hook timeout) and the owner's later answer is replayed as a prompt (decision 337). A server
   is protected by prefix match on `mcp__<server>__` (like kagent ApprovalBroker.protects). One
-  approval at a time; extra protected calls are denied.
+  approval at a time; extra protected calls are denied. An approved replay (restored record or
+  hold ran out) reports no execution span for the original call: the replayed call gets a new
+  tool_use id and its own ToolCall/ToolResult (decision 337).
 - 2026-12-22 Restore after Actor suspension: `/data/adapter/pty-pending.json` (0600) keeps the
   request. The PTY and hook are gone, so Resume boots `--resume <sessionId>` and types a replay
   prompt; an approval also allows exactly one equal call without asking again. Once an allow is

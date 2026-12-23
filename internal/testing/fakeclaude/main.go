@@ -269,9 +269,6 @@ func (f *fake) boot() error {
 	if f.sc.Boot.MinSeconds != nil {
 		minBoot = *f.sc.Boot.MinSeconds
 	}
-	if !f.sc.Boot.NoSessionStart {
-		f.hook("SessionStart", map[string]any{"source": "startup"})
-	}
 	ready := time.After(time.Until(start.Add(time.Duration(minBoot * float64(time.Second)))))
 	spin := time.NewTicker(40 * time.Millisecond)
 	defer spin.Stop()
@@ -294,6 +291,9 @@ wait:
 	}
 	if !f.sc.Boot.NoFooter {
 		f.emit("\r\n" + footerText + "\r\n")
+	}
+	if !f.sc.Boot.NoSessionStart { // after the footer: the session may take the hook as ready, so input can follow
+		f.hook("SessionStart", map[string]any{"source": "startup"})
 	}
 	f.inputLoop(in)
 	return nil

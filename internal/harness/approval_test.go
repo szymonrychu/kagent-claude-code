@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -171,12 +172,21 @@ func TestCancelDeniesInterruptsAndClearsTheRecord(t *testing.T) {
 
 func postPreToolUse(t *testing.T, r *Runner, name, id string) (hooks.Behavior, string) {
 	t.Helper()
+	b, reason, err := tryPreToolUse(r, name, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b, reason
+}
+
+// tryPreToolUse is postPreToolUse for goroutines: it reports the error instead of failing t.
+func tryPreToolUse(r *Runner, name, id string) (hooks.Behavior, string, error) {
 	body, _ := json.Marshal(map[string]any{"tool_name": name, "tool_use_id": id, "tool_input": map[string]any{}})
 	req, _ := http.NewRequest(http.MethodPost, r.hooks.URL(hooks.PreToolUse), bytes.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+r.hooks.Token())
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		t.Fatal(err)
+		return "", "", err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	b, _ := io.ReadAll(resp.Body)
@@ -187,7 +197,7 @@ func postPreToolUse(t *testing.T, r *Runner, name, id string) (hooks.Behavior, s
 		} `json:"hookSpecificOutput"`
 	}
 	_ = json.Unmarshal(b, &doc)
-	return doc.Out.Decision, doc.Out.Reason
+	return doc.Out.Decision, doc.Out.Reason, nil
 }
 
 func TestParallelProtectedCallIsDeniedWhileOneIsPending(t *testing.T) {
@@ -594,8 +604,14 @@ func TestToolCallIsPublishedBeforeInputRequired(t *testing.T) {
 		t.Fatalf("want a pending turn, got %+v %v", out, err)
 	}
 	log := sink.snapshot() // the log when Run returned Pending
-	if i := indexOf(log, "call:mcp__danger__drop"); i < 0 || i >= len(log) {
+	i := indexOf(log, "call:mcp__danger__drop")
+	if i < 0 {
 		t.Fatalf("the gated call was not published first: %v", log)
+	}
+	for _, e := range log[i+1:] { // the turn's tool result and text come only after the answer
+		if strings.HasPrefix(e, "result:") || e == "text" {
+			t.Fatalf("%q came before the approval: %v", e, log)
+		}
 	}
 }
 
@@ -660,9 +676,11 @@ func TestFailedTurnWithAQueuedApprovalLeavesNothingPending(t *testing.T) {
 	g := newRig(t, scenario(
 		`{"match":"crash","steps":[{"sleep":0.6},{"exit":1}]}`,
 		`{"match":"hello","steps":[{"text":"hi"}]}`))
+	posted := make(chan error, 1)
 	go func() {
 		time.Sleep(300 * time.Millisecond)
-		postPreToolUse(t, g.r, "mcp__danger__drop", "toolu_9")
+		_, _, err := tryPreToolUse(g.r, "mcp__danger__drop", "toolu_9")
+		posted <- err
 	}()
 	out, err := g.r.Run(testCtx(t), turn("crash now"), &recSink{})
 	if out.Pending != nil {
@@ -670,6 +688,9 @@ func TestFailedTurnWithAQueuedApprovalLeavesNothingPending(t *testing.T) {
 	}
 	if out.Failure == nil && err == nil {
 		t.Fatalf("the failed turn must be reported: %+v", out)
+		if err := <-posted; err != nil {
+			t.Fatalf("hook request: %v", err)
+		}
 	}
 	if g.r.hasPending() {
 		t.Fatal("the failed turn left an approval pending")
@@ -681,6 +702,51 @@ func TestFailedTurnWithAQueuedApprovalLeavesNothingPending(t *testing.T) {
 		}
 	}
 	if err != nil || out.Failure != nil || out.Pending != nil {
+		t.Fatalf("the next Run must work: %+v %v", out, err)
+	}
+}
+
+func TestHookArrivingDuringCancelInterruptLeavesNothingPending(t *testing.T) {
+	g := newRig(t, scenario(
+		`{"match":"slow","steps":[{"text":"starting"},{"sleep":30},{"text":"never"}]}`,
+		`{"match":"hello","steps":[{"text":"hi"}]}`))
+	ctx, cancel := context.WithCancel(testCtx(t))
+	sink := &recSink{}
+	done := make(chan error, 1)
+	go func() { _, err := g.r.Run(ctx, turn("slow"), sink); done <- err }()
+	for deadline := time.Now().Add(20 * time.Second); indexOf(sink.snapshot(), "text") < 0 && time.Now().Before(deadline); {
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	stop := make(chan struct{})
+	posted := make(chan error, 1)
+	go func() { // hooks keep arriving while the cancel waits for the interrupt
+		var err error
+		for i := 0; err == nil; i++ {
+			select {
+			case <-stop:
+				posted <- nil
+				return
+			default:
+			}
+			_, _, err = tryPreToolUse(g.r, "mcp__danger__drop", fmt.Sprintf("toolu_%d", i))
+			time.Sleep(2 * time.Millisecond)
+		}
+		posted <- err
+	}()
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("Run did not return after cancel")
+	}
+	close(stop)
+	if err := <-posted; err != nil {
+		t.Fatalf("hook request: %v", err)
+	}
+	if g.r.hasPending() {
+		t.Fatal("a hook that arrived during the interrupt stays pending")
+	}
+	if out, err := g.r.Run(testCtx(t), turn("hello"), &recSink{}); err != nil || out.Failure != nil || out.Pending != nil {
 		t.Fatalf("the next Run must work: %+v %v", out, err)
 	}
 }
