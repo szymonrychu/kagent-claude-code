@@ -750,6 +750,20 @@ type Delivery struct {
 // no turn the text starts a new one. A real dialog (permission prompt, question, usage limit)
 // refuses delivery with ErrDialogOpen.
 func (s *Session) Deliver(text string, lane Lane) (Delivery, error) {
+	return s.deliver("", text, lane)
+}
+
+// DeliverInto types text into the running turn turnID and never starts a turn: it fails with
+// ErrNoTurn when that turn is not the running one (it ended, or a later one runs).
+func (s *Session) DeliverInto(turnID, text string, lane Lane) (Delivery, error) {
+	if turnID == "" {
+		return Delivery{}, ErrNoTurn
+	}
+	return s.deliver(turnID, text, lane)
+}
+
+// deliver is Deliver; a non-empty turnID restricts it to that running turn.
+func (s *Session) deliver(turnID, text string, lane Lane) (Delivery, error) {
 	if lane != LaneRegular && lane != LaneInterrupt {
 		return Delivery{}, ErrBadLane
 	}
@@ -757,6 +771,10 @@ func (s *Session) Deliver(text string, lane Lane) (Delivery, error) {
 		return Delivery{}, ErrSlashCommand
 	}
 	s.mu.Lock()
+	if turnID != "" && (s.cur == nil || s.cur.id != turnID) {
+		s.mu.Unlock()
+		return Delivery{}, ErrNoTurn
+	}
 	if s.state == StateReady && s.cur == nil {
 		s.mu.Unlock()
 		id, err := s.Submit(text)

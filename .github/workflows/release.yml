@@ -58,6 +58,8 @@ jobs:
           regctl image digest "$src" >/dev/null || { echo "::error::$src not in Harbor; main build must finish first" >&2; exit 1; }
           # Never move an existing X.Y.Z: allowed only when it already is this exact image.
           want=$(regctl image digest "$src")
+          # The digest goes into the Harness workload.image, which kagent accepts only pinned.
+          echo "image digest: $IMAGE:${tag#v}@$want"
           # A lookup failure counts as missing only when the tag is truly absent; other errors fail the job.
           have=
           tags=$(regctl tag ls "$IMAGE")

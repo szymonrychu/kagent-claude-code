@@ -99,9 +99,48 @@ Actor with a fresh state directory.
 
 ### Lanes
 
-`Runner.Deliver(text, lane)` is the seam for messages sent into a running turn (the transport is a
-later task). The regular lane is Enter (Claude takes it at the next tool boundary), the interrupt
-lane is Ctrl+Enter (now). Delivery is refused while an approval is pending.
+Messages sent into a running turn are typed by the inbox poller below through
+`Session.DeliverInto` (via `deliverInto`); `Runner.Deliver` is not the transport. The regular lane
+is Enter (Claude takes it at the next tool boundary), the interrupt lane is Ctrl+Enter (now).
+Nothing is typed while an approval is pending.
+
+### Mid-turn messages
+
+With `ANY_AGENTS_INBOX_URL` set (for example
+`http://any-agents-server.any-agents.svc.cluster.local:8085`) the harness long-polls the
+any-agents inbox of the session while a turn runs. The session id is the A2A contextId of the
+turn. Each claimed message is typed into the running turn only (`Session.DeliverInto`, never a new
+turn; lane `interrupt` is Ctrl+Enter, anything else Enter) and then acked `delivered`, meaning it
+is in Claude's input queue of the running turn and reaches the model at the next tool boundary. A
+message is never started as a new turn by the poller. One that cannot be typed is acked `refused`
+with a short reason (`approval_pending`, `dialog_open`, `no_session`, `session_dead`,
+`turn_ended`, `not_ready`, ...), and any-agents queues it for later, except `approval_pending`:
+any-agents answers the sender with a notice and does not queue it (decision 314). No poll is sent
+while an ack is outstanding: a failed ack is retried with backoff, also by the next turn. Polling
+starts once the prompt is submitted and stops when the turn ends or parks for an approval. While
+an approval is pending (the hook is blocked, before the park) a claimed message is refused
+`approval_pending`; nothing is typed into the waiting PTY, which may be gone if the Actor is
+suspended. A poll in flight finishes in the background and what it claims is refused
+`approval_pending` if the turn parked for an approval, `turn_ended` otherwise. If Claude runs a
+message the poller typed as a follow-on turn after the first one ends, that turn is streamed in
+the same A2A turn (the result is the last turn's; at most 8 follow-on turns, 10s wait for each to
+start). Messages typed before an approval parks the turn are still followed after the resume. At
+turn end an ack never holds the turn up: it is retried in the background and before the next poll,
+and the next poller waits for it only until its own turn ends. Failed polls back off from 1s to
+30s. Message text is never logged. Unset the variable and nothing is polled.
+
+No credential is sent: the Substrate egress gateway injects the agent's actorJwt as the
+`Authorization` bearer for the origin. Example policy, adjust to your EgressPolicy schema:
+
+```yaml
+credentials:
+  - type: actorJwt
+    audiences: [any-agents, kagent-agent-info]
+    origin: http://any-agents-server.any-agents.svc.cluster.local:8085
+```
+
+any-agents answers 404 when the caller is not the session's agent actor and 403 when it is not
+an agent; the poller then retries only every 30s.
 
 ## Layout
 
@@ -109,6 +148,7 @@ lane is Ctrl+Enter (now). Delivery is refused while an approval is pending.
 |------|------|
 | `cmd/kagent-claude` | fork of kagent's harness main (bootstrap, agent card, telemetry, A2A app) |
 | `internal/harness` | executor, adapter (materialized files, env) and the PTY `Runner` with approvals |
+| `internal/inbox` | any-agents session inbox client (poll, ack) |
 | `internal/pty`, `session`, `hooks`, `settings`, `transcript`, `redact` | PTY core (S-90 PR 4) |
 | `internal/testing/fakeclaude` | scripted fake claude TUI for the tests |
 | `image/` | OAuth entrypoint, managed settings (static, checked against `settings.RenderManaged`), mise config |

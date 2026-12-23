@@ -124,7 +124,7 @@ func newAdapter(ctx context.Context, input adapterInput) (*Runner, error) {
 		Workdir: input.Workspace, ConfigDir: claudeDir, StateDir: filepath.Join(input.DurableDir, "adapter"),
 		SettingsPath: filepath.Join(input.EphemeralDir, "settings.json"),
 		ExtraArgs:    args, Env: environment, APIKey: lookupEnvironment(environment, config.AnthropicAPIKeyEnvName),
-		ProtectedMCP: protected, MaxEventBytes: cfg.MaxEventBytes, InterruptGrace: cfg.InterruptGrace(),
+		ProtectedMCP: protected, InboxURL: lookupEnvironment(environment, "ANY_AGENTS_INBOX_URL"), MaxEventBytes: cfg.MaxEventBytes, InterruptGrace: cfg.InterruptGrace(),
 	})
 }
 

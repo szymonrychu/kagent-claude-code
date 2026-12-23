@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/szymonrychu/kagent-claude-code/internal/hooks"
+	"github.com/szymonrychu/kagent-claude-code/internal/inbox"
 	"github.com/szymonrychu/kagent-claude-code/internal/redact"
 	"github.com/szymonrychu/kagent-claude-code/internal/session"
 	"github.com/szymonrychu/kagent-claude-code/internal/settings"
@@ -75,6 +76,8 @@ type RunnerConfig struct {
 	// ToolCallWait bounds how long a gated call waits for its ToolCall event to be published
 	// before the turn parks (default 1s).
 	ToolCallWait time.Duration
+	// InboxURL is the any-agents server (ANY_AGENTS_INBOX_URL); empty switches mid-turn messages off.
+	InboxURL string
 }
 
 // Runner drives one interactive Claude Code session for the Actor's turns. It implements
@@ -108,6 +111,15 @@ type Runner struct {
 	toolNames map[string]string
 	declined  map[string]bool // tool ids the decider denied: their results are declined
 	closeOnce sync.Once
+	inbox     *inbox.Client // nil: mid-turn messages are off
+	inboxTm   inboxTimings
+	inboxS    inboxState
+	typing    int                 // deliverInto calls in flight: their message is not in typed yet
+	tap       func(session.Event) // tests: sees every session event
+
+	// typed holds the messages the poller typed that the transcript has not shown yet (true), or
+	// shown before the poller noted them (false).
+	typed map[string]bool
 }
 
 type pendingIdentity struct {
@@ -175,7 +187,12 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	}
 	r := &Runner{
 		cfg: cfg, hooks: srv, redactor: redact.FromEnv(cfg.Env), protected: map[string]bool{},
-		evWake: make(chan struct{}, 1), pendCh: make(chan *livePending, 1), toolNames: map[string]string{}, declined: map[string]bool{},
+		evWake: make(chan struct{}, 1), pendCh: make(chan *livePending, 1), toolNames: map[string]string{}, declined: map[string]bool{}, typed: map[string]bool{},
+	}
+	if cfg.InboxURL != "" {
+		r.inbox = inbox.New(inbox.Config{BaseURL: cfg.InboxURL})
+		r.inboxTm = defaultInboxTimings()
+		r.inboxS.flush = make(chan struct{}, 1)
 	}
 	for _, name := range cfg.ProtectedMCP {
 		r.protected[name] = true
@@ -210,6 +227,9 @@ type listener struct {
 }
 
 func (l listener) OnEvent(e session.Event) {
+	if l.r.tap != nil {
+		l.r.tap(e)
+	}
 	l.r.mu.Lock()
 	if l.gen == l.r.gen && !l.r.closed {
 		l.r.evq = append(l.r.evq, e)
@@ -298,7 +318,8 @@ func (r *Runner) Run(ctx context.Context, t runtime.Turn, sink runtime.EventSink
 // one matching call through (a restored approval).
 func (r *Runner) drive(ctx context.Context, sink runtime.EventSink, sessionID, prompt string, replay *replayAllow) (out runtime.Outcome, _ error) {
 	r.setActive(true)
-	defer func() { r.endActive(out.Pending != nil) }()
+	stopInbox := func() {}
+	defer func() { stopInbox(); r.endActive(out.Pending != nil) }()
 	sess, id, booted, err := r.ensureSession(ctx, sessionID)
 	if err != nil {
 		return runtime.Outcome{}, &startError{err: err}
@@ -312,15 +333,91 @@ func (r *Runner) drive(ctx context.Context, sink runtime.EventSink, sessionID, p
 	r.replay = replay
 	r.textSeen = false
 	r.lastAt = time.Now()
+	r.turnID = ""
+	r.typed = map[string]bool{}
 	r.mu.Unlock()
 	turnID, err := sess.Submit(prompt)
 	if err != nil {
 		return runtime.Outcome{}, fmt.Errorf("submit prompt: %w", err)
 	}
-	r.mu.Lock()
-	r.turnID = turnID
-	r.mu.Unlock()
+	r.setTurn(turnID)
+	stopInbox = r.startInbox(r.contextID()) // only a running turn takes messages
 	return r.consume(ctx, sink, sess, turnID)
+}
+
+func (r *Runner) setTurn(id string) {
+	r.mu.Lock()
+	r.turnID = id
+	r.mu.Unlock()
+}
+
+func (r *Runner) currentTurn() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.turnID
+}
+
+// noteTypedLocked remembers a message the poller typed until the transcript shows it was read.
+// r.mu is held.
+func (r *Runner) noteTypedLocked(id string) {
+	if id == "" {
+		return
+	}
+	if pending, seen := r.typed[id]; seen && !pending { // the event came first
+		delete(r.typed, id)
+		return
+	}
+	r.typed[id] = true
+}
+
+// noteRead settles a message after its message_delivered or message_dropped event. It reports
+// whether the poller had typed it and it was still pending.
+func (r *Runner) noteRead(id string) bool {
+	if id == "" {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.typed[id] {
+		delete(r.typed, id)
+		return true
+	}
+	r.typed[id] = false
+	return false
+}
+
+// claimRead settles a NewTurn message_delivered event. typed is true when the poller had typed the
+// message and it was still pending. hold is true when it is not recorded yet but a deliverInto is
+// still in flight (r.typing), so the caller keeps the event and asks again. Otherwise the message
+// is noted as read before it was typed, like noteRead.
+func (r *Runner) claimRead(id string) (typed, hold bool) {
+	if id == "" {
+		return false, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.typed[id] {
+		delete(r.typed, id)
+		return true, false
+	}
+	if r.typing > 0 {
+		return false, true
+	}
+	r.typed[id] = false
+	return false, false
+}
+
+// typedPending counts the messages the poller typed that are unread, plus those being typed.
+func (r *Runner) typedPending() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := r.typing
+	for _, pending := range r.typed {
+		if pending {
+			n++
+		}
+	}
+	return n
 }
 
 // endActive ends the active window. Unless the turn parks, a hook that slipped in since consume
@@ -344,6 +441,12 @@ func (r *Runner) setTask(id pendingIdentity) {
 	r.mu.Unlock()
 }
 
+func (r *Runner) contextID() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.task.contextID
+}
+
 func (r *Runner) hasPending() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -353,6 +456,90 @@ func (r *Runner) hasPending() bool {
 // consume maps events of turnID to sink until the turn ends, parks for an approval, the context
 // is canceled or the sink fails.
 func (r *Runner) consume(ctx context.Context, sink runtime.EventSink, sess *session.Session, turnID string) (runtime.Outcome, error) {
+	for follow := 0; ; follow++ {
+		out, err := r.consumeTurn(ctx, sink, sess, turnID)
+		if err != nil || out.Pending != nil || out.Failure != nil || ctx.Err() != nil {
+			return out, err
+		}
+		if follow >= maxFollowOn && r.typedPending() > 0 {
+			// Checked before followOn: it points the poller at the turn it returns.
+			slog.Warn("too many follow-on turns; the rest is left to Claude", "limit", maxFollowOn)
+			return out, nil
+		}
+		next, ok := r.followOn(ctx, sess)
+		if !ok {
+			return out, nil
+		}
+		turnID = next
+		r.mu.Lock()
+		r.textSeen = false
+		r.mu.Unlock()
+	}
+}
+
+// followOn waits while messages the poller typed into the finished turn are unread. Claude runs
+// them as a turn of its own (message_delivered with NewTurn): that turn is part of the same A2A
+// turn, and its id is returned. False when nothing is pending, they were dropped, or nothing
+// started within followOnWait.
+func (r *Runner) followOn(ctx context.Context, sess *session.Session) (string, bool) {
+	timer := time.NewTimer(followOnWait)
+	defer timer.Stop()
+	dead := sess.Done()
+	// NewTurn events of messages whose typing is still being recorded: id -> turn.
+	held := map[string]string{}
+	for {
+		for {
+			ev, ok := r.pop()
+			if !ok {
+				break
+			}
+			switch ev.Type {
+			case session.EventMessageDelivered:
+				if !ev.NewTurn {
+					r.noteRead(ev.MessageID)
+					break
+				}
+				typed, hold := r.claimRead(ev.MessageID)
+				if typed { // only a message the poller typed is followed
+					r.setTurn(ev.TurnID)
+					return ev.TurnID, true
+				}
+				if hold {
+					held[ev.MessageID] = ev.TurnID
+				}
+			case session.EventMessageDropped:
+				r.noteRead(ev.MessageID)
+			}
+		}
+		// deliverInto has recorded it by now, or it was not the poller's.
+		for id, turn := range held {
+			typed, hold := r.claimRead(id)
+			if typed {
+				r.setTurn(turn)
+				return turn, true
+			}
+			if !hold {
+				delete(held, id)
+			}
+		}
+		if r.typedPending() == 0 {
+			return "", false
+		}
+		select {
+		case <-r.evWake:
+		case <-timer.C:
+			slog.Warn("a typed message did not start a follow-on turn")
+			return "", false
+		case <-dead:
+			return "", false
+		case <-ctx.Done():
+			return "", false
+		}
+	}
+}
+
+// consumeTurn is consume for one Claude turn.
+func (r *Runner) consumeTurn(ctx context.Context, sink runtime.EventSink, sess *session.Session, turnID string) (runtime.Outcome, error) {
 	dead := sess.Done()
 	var deadTimer <-chan time.Time
 	for {
@@ -396,6 +583,9 @@ func (r *Runner) consume(ctx context.Context, sink runtime.EventSink, sess *sess
 
 // handle maps one session event; done reports that the turn is over.
 func (r *Runner) handle(sink runtime.EventSink, ev session.Event, turnID string) (runtime.Outcome, bool, error) {
+	if ev.Type == session.EventMessageDelivered || ev.Type == session.EventMessageDropped {
+		r.noteRead(ev.MessageID)
+	}
 	if ev.TurnID != "" && ev.TurnID != turnID {
 		return runtime.Outcome{}, false, nil
 	}
@@ -565,9 +755,48 @@ func (r *Runner) drainModelCalls(sink runtime.ModelCallSink, turnID string) {
 
 // --- Deliver ---
 
-// Deliver types text into the live session on lane. It is the seam the mid-turn transport uses
-// and refuses while an approval waits for the owner (Claude cannot read it then).
+// Deliver types text into the live session on lane. It refuses while an approval waits for the
+// owner (Claude cannot read it then). It is not what the inbox poller uses (see deliverInto).
 func (r *Runner) Deliver(text string, lane session.Lane) (session.Delivery, error) {
+	sess, err := r.liveSession()
+	if err != nil {
+		return session.Delivery{}, err
+	}
+	return sess.Deliver(text, lane)
+}
+
+// deliverInto types text into the running turn turnID only: it never starts a turn. An empty
+// turnID means the turn has not started yet (ErrNotReady). While the typing is in flight it is
+// counted in r.typing, which keeps followOn from concluding; the message is recorded in the same
+// critical section that drops the count, so a Stop handled between the typing and the record
+// cannot lose its follow-on turn. A failed delivery records nothing.
+func (r *Runner) deliverInto(turnID, text string, lane session.Lane) (session.Delivery, error) {
+	sess, err := r.liveSession()
+	if err != nil {
+		return session.Delivery{}, err
+	}
+	if turnID == "" {
+		return session.Delivery{}, session.ErrNotReady
+	}
+	r.mu.Lock()
+	r.typing++
+	r.mu.Unlock()
+	d, err := sess.DeliverInto(turnID, text, lane)
+	r.mu.Lock()
+	r.typing--
+	if err == nil {
+		r.noteTypedLocked(d.MessageID)
+	}
+	r.mu.Unlock()
+	select { // a followOn waiting on the count re-checks
+	case r.evWake <- struct{}{}:
+	default:
+	}
+	return d, err
+}
+
+// liveSession is the session messages may be typed into, or why none may.
+func (r *Runner) liveSession() (*session.Session, error) {
 	r.mu.Lock()
 	pending, sess := r.pend != nil || r.parked != nil, r.sess
 	r.mu.Unlock()
@@ -578,11 +807,11 @@ func (r *Runner) Deliver(text string, lane session.Lane) (session.Delivery, erro
 	}
 	switch {
 	case pending:
-		return session.Delivery{}, ErrApprovalPending
+		return nil, ErrApprovalPending
 	case sess == nil:
-		return session.Delivery{}, ErrNoSession
+		return nil, ErrNoSession
 	}
-	return sess.Deliver(text, lane)
+	return sess, nil
 }
 
 // --- helpers shared with the pending turn ---

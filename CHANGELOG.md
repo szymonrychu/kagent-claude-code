@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.3.0 - 2026-12-23
+
+Mid-turn messages (S-90, T-724).
+
+### Added
+
+- `internal/inbox` and a per-turn poller in the Runner: with `ANY_AGENTS_INBOX_URL` set, messages
+  sent to the session through any-agents are long-polled while a turn runs, typed into the live
+  turn with `Session.DeliverInto` (regular or interrupt lane; only into the running turn, never a
+  new turn) and acked `delivered` or `refused` (`approval_pending`, `dialog_open`, `turn_ended`,
+  ...). A message Claude runs as a follow-on turn is streamed in the same A2A turn (at most 8
+  follow-on turns, 10s wait for each to start). During a pending approval a claimed message is
+  refused `approval_pending` and any-agents answers the sender with a notice; it is not queued
+  (decision 314). No credential is sent; the egress gateway injects the actorJwt.
+
 ## v0.2.0 - 2026-12-22
 
 PTY harness for kagent's built-in Claude seam (S-90). Breaking: this replaces the BYO 0.1.0 agent.
@@ -15,7 +30,8 @@ The Harness must now use `claude: {}` plus `workload.image`, no longer `byo: {}`
   an A2A input-required task through a PreToolUse http hook. Resume answers the waiting hook; after
   an Actor suspension the pending record on `/data` is replayed as a prompt. Parallel protected
   calls are denied while one is pending.
-- `Runner.Deliver`, the seam for mid-turn messages (refused while an approval is pending).
+- `Runner.Deliver`, a seam for typing text into a running turn (refused while an approval is
+  pending); the inbox poller uses `Session.DeliverInto`, not this.
 - Image on `ghcr.io/kagent-dev/kagent/claude-harness:1.0.2`: latest Claude Code native musl build
   (sha256 checked against its manifest), tini, mise, gh, glab, the OAuth entrypoint and a static
   `/etc/claude-code/managed-settings.json` (tested against `settings.RenderManaged`).
