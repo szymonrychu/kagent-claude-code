@@ -51,7 +51,7 @@ kind: Agent
 metadata: {name: claude-code, namespace: agents}
 spec:
   harnessRef: {name: claude-code}
-  egressPolicyRefs: [{name: claude-oauth}, {name: any-agents-inbox}]
+  egressPolicyRefs: [{name: claude-oauth}]
 ```
 
 Field names follow the kagent v1.0.2 `v1alpha3` types; check them against your cluster. The Secret
@@ -151,7 +151,16 @@ spec:
 ```
 
 kagent applies an EgressPolicy only to Agents in its namespace that list it, so the Agent must
-reference `any-agents-inbox` in `egressPolicyRefs` (see the Agent example above).
+reference `any-agents-inbox` in `egressPolicyRefs`, and the Harness must set the URL (the rest of
+the Agent and Harness is as in the example under Use):
+
+```yaml
+# Harness spec.env, next to CLAUDE_CODE_OAUTH_TOKEN
+- {name: ANY_AGENTS_INBOX_URL, value: "http://any-agents-server.any-agents.svc.cluster.local:8085"}
+---
+# Agent spec
+egressPolicyRefs: [{name: claude-oauth}, {name: any-agents-inbox}]
+```
 
 any-agents answers 404 when the caller is not the session's agent actor and 403 when it is not
 an agent; the poller then retries only every 30s.
