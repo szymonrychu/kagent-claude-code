@@ -189,6 +189,7 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	if cfg.InboxURL != "" {
 		r.inbox = inbox.New(inbox.Config{BaseURL: cfg.InboxURL})
 		r.inboxTm = defaultInboxTimings()
+		r.inboxS.flush = make(chan struct{}, 1)
 	}
 	for _, name := range cfg.ProtectedMCP {
 		r.protected[name] = true
@@ -382,6 +383,27 @@ func (r *Runner) noteRead(id string) bool {
 	return false
 }
 
+// claimRead settles a NewTurn message_delivered event. typed is true when the poller had typed the
+// message and it was still pending. hold is true when it is not recorded yet but a deliverInto is
+// still in flight (r.typing), so the caller keeps the event and asks again. Otherwise the message
+// is noted as read before it was typed, like noteRead.
+func (r *Runner) claimRead(id string) (typed, hold bool) {
+	if id == "" {
+		return false, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.typed[id] {
+		delete(r.typed, id)
+		return true, false
+	}
+	if r.typing > 0 {
+		return false, true
+	}
+	r.typed[id] = false
+	return false, false
+}
+
 // typedPending counts the messages the poller typed that are unread, plus those being typed.
 func (r *Runner) typedPending() int {
 	r.mu.Lock()
@@ -459,6 +481,7 @@ func (r *Runner) followOn(ctx context.Context, sess *session.Session) (string, b
 	timer := time.NewTimer(followOnWait)
 	defer timer.Stop()
 	dead := sess.Done()
+	held := map[string]string{} // NewTurn events of messages whose typing is still being recorded: id -> turn
 	for {
 		for {
 			ev, ok := r.pop()
@@ -467,12 +490,30 @@ func (r *Runner) followOn(ctx context.Context, sess *session.Session) (string, b
 			}
 			switch ev.Type {
 			case session.EventMessageDelivered:
-				if r.noteRead(ev.MessageID) && ev.NewTurn { // only a message the poller typed is followed
+				if !ev.NewTurn {
+					r.noteRead(ev.MessageID)
+					break
+				}
+				typed, hold := r.claimRead(ev.MessageID)
+				if typed { // only a message the poller typed is followed
 					r.setTurn(ev.TurnID)
 					return ev.TurnID, true
 				}
+				if hold {
+					held[ev.MessageID] = ev.TurnID
+				}
 			case session.EventMessageDropped:
 				r.noteRead(ev.MessageID)
+			}
+		}
+		for id, turn := range held { // deliverInto has recorded it by now, or it was not the poller's
+			typed, hold := r.claimRead(id)
+			if typed {
+				r.setTurn(turn)
+				return turn, true
+			}
+			if !hold {
+				delete(held, id)
 			}
 		}
 		if r.typedPending() == 0 {

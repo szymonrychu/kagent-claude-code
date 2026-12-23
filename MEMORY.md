@@ -79,6 +79,13 @@
   next turn's poller. At stop a poll in flight finishes in the background (uncancelled, bounded);
   what it claims is refused `turn_ended` and the next poller waits for it. Backoff 1s doubling to
   30s (404/403 start at 30s).
+- 2026-12-23 Decision 314 (approval pending): the poller does not poll while `hasPending()` (hook
+  blocked or parked), so messages stay in the any-agents inbox and the resumed turn's poller claims
+  them first. Only a claim already in flight when the approval starts is refused `approval_pending`.
+  Never type into the PTY then: the Actor may be suspended and the PTY die. Acks flush under a
+  channel semaphore (`inboxState.flush`) that `settleInbox` waits on with its ctx, so a slow
+  background ack never holds a turn end. `followOn` holds a NewTurn event whose message is still
+  being typed (`r.typing`>0, `claimRead`) until `deliverInto` records it.
 - 2026-12-23 The inbox client sends no credential: the egress gateway injects the actorJwt for the
   origin. Not verified against a live gateway.
 - 2026-12-23 One A2A turn per message: when Claude runs a message the poller typed as a turn of its

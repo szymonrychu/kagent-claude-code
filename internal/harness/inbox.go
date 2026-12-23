@@ -41,7 +41,7 @@ type inboxAck struct{ session, id, result, reason string }
 type inboxState struct {
 	mu     sync.Mutex
 	acks   []inboxAck
-	flush  sync.Mutex    // one flush at a time
+	flush  chan struct{} // capacity 1: one flush at a time, taken with a context
 	bgDone chan struct{} // closed when the abandoned poll and its refusals are done; nil when none
 }
 
@@ -75,6 +75,14 @@ func (r *Runner) pollInbox(ctx context.Context, session string) {
 	backoff := time.Duration(0)
 	for ctx.Err() == nil {
 		if !r.settleInbox(ctx) {
+			return
+		}
+		// While an approval is pending nothing is claimed: the messages stay in the any-agents inbox
+		// and the poller of the resumed turn claims them.
+		for r.hasPending() && ctx.Err() == nil {
+			sleepCtx(ctx, tm.minPoll)
+		}
+		if ctx.Err() != nil {
 			return
 		}
 		began := time.Now()
@@ -134,7 +142,7 @@ func (r *Runner) abandonPoll(session string, ch <-chan pollResult) {
 		for _, m := range res.msgs {
 			r.queueAck(session, m.ID, inbox.ResultRefused, "turn_ended")
 		}
-		r.flushAcks(inboxAckTries)
+		r.flushAcks(context.Background(), inboxAckTries)
 	}()
 }
 
@@ -158,7 +166,7 @@ func (r *Runner) settleInbox(ctx context.Context) bool {
 		s.mu.Unlock()
 	}
 	backoff := time.Duration(0)
-	for !r.flushAcks(1) {
+	for !r.flushAcks(ctx, 1) {
 		backoff = nextBackoff(backoff, r.inboxTm, nil)
 		slog.Warn("inbox ack still outstanding", "retry_in", backoff)
 		sleepCtx(ctx, backoff)
@@ -247,7 +255,7 @@ func (r *Runner) ackInbox(ctx context.Context, sessionID, msgID, result, reason 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		r.flushAcks(inboxAckTries)
+		r.flushAcks(context.Background(), inboxAckTries)
 	}()
 	select {
 	case <-done:
@@ -256,10 +264,15 @@ func (r *Runner) ackInbox(ctx context.Context, sessionID, msgID, result, reason 
 }
 
 // flushAcks sends the owed acks in order, trying each up to tries times; true when none is owed.
-func (r *Runner) flushAcks(tries int) bool {
+// Waiting for another flush to finish ends with ctx: false then, the acks stay owed.
+func (r *Runner) flushAcks(ctx context.Context, tries int) bool {
 	s := &r.inboxS
-	s.flush.Lock()
-	defer s.flush.Unlock()
+	select {
+	case s.flush <- struct{}{}:
+	case <-ctx.Done():
+		return false
+	}
+	defer func() { <-s.flush }()
 	for {
 		s.mu.Lock()
 		if len(s.acks) == 0 {

@@ -99,9 +99,10 @@ Actor with a fresh state directory.
 
 ### Lanes
 
-`Runner.Deliver(text, lane)` is the seam for messages sent into a running turn (the transport is the
-inbox poller below). The regular lane is Enter (Claude takes it at the next tool boundary), the interrupt
-lane is Ctrl+Enter (now). Delivery is refused while an approval is pending.
+Messages sent into a running turn are typed by the inbox poller below through `Session.DeliverInto`
+(via `deliverInto`); `Runner.Deliver` is not the transport. The regular lane is Enter (Claude takes it at
+the next tool boundary), the interrupt lane is Ctrl+Enter (now). Nothing is typed while an approval is
+pending.
 
 ### Mid-turn messages
 
@@ -112,15 +113,19 @@ turn. Each claimed message is typed into the running turn only (`Session.Deliver
 turn; lane `interrupt` is Ctrl+Enter, anything else Enter) and then acked `delivered`, meaning it is in Claude's input
 queue of the running turn and reaches the model at the next tool boundary. A message is never
 started as a new turn by the poller. One that cannot be typed is acked `refused` with a short
-reason (`approval_pending`, `dialog_open`, `no_session`, `session_dead`, `turn_ended`,
+reason (`approval_pending` only for a claim already in flight when an approval starts, `dialog_open`, `no_session`, `session_dead`, `turn_ended`,
 `not_ready`, ...), and any-agents queues it for later. No poll is sent while an ack is
 outstanding: a failed ack is retried with backoff, also by the next turn. Polling starts once the
-prompt is submitted and stops when the turn ends or parks for an approval; a poll in flight then
+prompt is submitted and stops when the turn ends or parks for an approval. While an approval is pending (the
+hook is blocked, before the park) the poller stops polling, so messages stay in the any-agents inbox and
+the poller of the resumed turn claims them and types them first; nothing is typed into the waiting PTY,
+which may be gone if the Actor is suspended. A poll in flight
 finishes in the background and what it claims is refused `turn_ended`. If Claude runs a message
 the poller typed as a follow-on turn after the first one ends, that turn is streamed in the same
 A2A turn (the result is the last turn's; at most 8 follow-on turns, 10s wait for each to start).
 Messages typed before an approval parks the turn are still followed after the resume. At turn end
-an ack never holds the turn up: it is retried in the background and before the next poll. Failed polls back off from 1s to 30s. Message text is never
+an ack never holds the turn up: it is retried in the background and before the next poll, and the next
+poller waits for it only until its own turn ends. Failed polls back off from 1s to 30s. Message text is never
 logged. Unset the variable and nothing is polled.
 
 No credential is sent: the Substrate egress gateway injects the agent's actorJwt as the

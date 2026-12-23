@@ -561,3 +561,91 @@ func TestTypedMessagesSurviveAnApprovalPark(t *testing.T) {
 		t.Fatal("resume discarded a message typed before the park")
 	}
 }
+
+func TestInboxPausesPollingWhileApprovalPending(t *testing.T) {
+	f := newFakeAnyAgents(t)
+	g := inboxRig(t, f, scenario())
+	g.r.mu.Lock()
+	g.r.pend = &livePending{}
+	g.r.mu.Unlock()
+	stop := g.r.startInbox("ctx-1")
+	defer stop()
+	f.push("m8", "waits in the inbox", "regular")
+	time.Sleep(300 * time.Millisecond)
+	if n := f.pollCount(); n != 0 {
+		t.Fatalf("%d polls while an approval was pending", n)
+	}
+	if acks := f.ackList(); len(acks) != 0 {
+		t.Fatalf("acks %v", acks)
+	}
+	g.r.mu.Lock()
+	g.r.pend = nil
+	g.r.mu.Unlock()
+	deadline := time.Now().Add(5 * time.Second)
+	for len(f.ackList()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if acks := f.ackList(); len(acks) != 1 || acks[0]["id"] != "m8" {
+		t.Fatalf("the message was not claimed once the approval ended: %v", acks)
+	}
+}
+
+func TestInboxSettleDoesNotWaitOnABackgroundFlushPastTheContext(t *testing.T) {
+	f := newFakeAnyAgents(t)
+	f.slowID, f.ackWait = "m9", 1500*time.Millisecond
+	g := inboxRig(t, f, scenario())
+	g.r.queueAck("ctx-1", "m9", inbox.ResultDelivered, "")
+	go g.r.flushAcks(context.Background(), 1) // holds the flush for the slow ack
+	time.Sleep(100 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	began := time.Now()
+	if g.r.settleInbox(ctx) {
+		t.Fatal("settle reported success with an ack outstanding")
+	}
+	if took := time.Since(began); took > 700*time.Millisecond {
+		t.Fatalf("settleInbox held the turn end for %v", took)
+	}
+	// Without a deadline it still waits for the ack: nothing is polled before it is accepted.
+	if !g.r.settleInbox(context.Background()) {
+		t.Fatal("settle failed")
+	}
+	if acks := f.ackList(); len(acks) != 1 || acks[0]["id"] != "m9" {
+		t.Fatalf("acks %v", acks)
+	}
+}
+
+func TestFollowOnKeepsANewTurnEventThatArrivesBeforeTheTypingIsRecorded(t *testing.T) {
+	g, sess := sessionAfterRun(t)
+	g.r.mu.Lock()
+	g.r.typing = 1
+	g.r.mu.Unlock()
+	g.r.injectEvent(session.Event{Type: session.EventMessageDelivered, MessageID: "early", TurnID: "t3", NewTurn: true})
+	type res struct {
+		id string
+		ok bool
+	}
+	done := make(chan res, 1)
+	go func() { id, ok := g.r.followOn(testCtx(t), sess); done <- res{id, ok} }()
+	select {
+	case r := <-done:
+		t.Fatalf("followOn concluded with the typing in flight: %+v", r)
+	case <-time.After(150 * time.Millisecond):
+	}
+	g.r.mu.Lock()
+	g.r.typing--
+	g.r.noteTypedLocked("early")
+	g.r.mu.Unlock()
+	select {
+	case g.r.evWake <- struct{}{}:
+	default:
+	}
+	select {
+	case r := <-done:
+		if !r.ok || r.id != "t3" {
+			t.Fatalf("followOn %+v", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("followOn did not return")
+	}
+}
