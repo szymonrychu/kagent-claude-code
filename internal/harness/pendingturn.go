@@ -250,6 +250,10 @@ func (p *pendingTurn) resumeLive(ctx context.Context, sink runtime.EventSink, ap
 		return runtime.Outcome{}, false, nil
 	}
 	sess := r.sess
+	if sess == nil {
+		r.mu.Unlock()
+		return runtime.Outcome{}, true, ErrNoSession
+	}
 	r.parked = nil
 	if r.pend == p.live {
 		r.pend = nil
@@ -263,9 +267,6 @@ func (p *pendingTurn) resumeLive(ctx context.Context, sink runtime.EventSink, ap
 	defer func() { r.endActive(out.Pending != nil) }()
 	r.noteDecision(p.live.toolID, d)
 	p.live.answer <- d
-	if sess == nil {
-		return runtime.Outcome{}, true, ErrNoSession
-	}
 	out, err = r.consume(ctx, sink, sess, p.turnID)
 	return out, true, err
 }
@@ -321,7 +322,8 @@ func (r *Runner) RestorePending() (taskID, contextID string, pending runtime.Pen
 		return "", "", nil, err
 	}
 	if rec.Resuming {
-		_ = clearPending(r.cfg.StateDir)
+		// Kept on disk like kagent's abandoned phase: every call reports the abandonment until the
+		// Actor is replaced by a new session (new state dir).
 		return "", "", nil, runtime.ErrSessionAbandoned
 	}
 	req, err := rec.request()

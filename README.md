@@ -91,8 +91,11 @@ After an Actor suspension the PTY and hook are gone. The pending request is kept
 call to X with input {...}. Call it again now with the same input." (that one call is allowed
 without asking again), for a denial "The owner denied your call to X: reason. Do not retry it.",
 for answers "The owner answered your questions: ...". If an answer was already handed to Claude
-before the restart the record is dropped and the task fails with "cannot be resumed", because the
-call may have run.
+before the restart the record is kept and every `RestorePending` call returns
+`runtime.ErrSessionAbandoned` (the task fails with "cannot be resumed"), because the call may have
+run. This mirrors kagent's Claude driver (abandoned phase): kagent's executor restores before every
+admission, so the abandoned Actor accepts no further turn, and a new session means a replaced
+Actor with a fresh state directory.
 
 ### Lanes
 

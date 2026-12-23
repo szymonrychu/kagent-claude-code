@@ -554,6 +554,13 @@ func (f *fake) runTurn(prompt string) {
 func (f *fake) runOne(prompt string) string {
 	spec := f.pick(prompt)
 	f.log(map[string]any{"event": "turn", "prompt": prompt})
+	for drained := false; !drained; { // an ESC left over from the previous turn must not hit this one
+		select {
+		case <-f.escCh:
+		default:
+			drained = true
+		}
+	}
 	esc := &escState{ignore: spec.IgnoreEsc}
 	f.userLine(prompt)
 	f.hook("UserPromptSubmit", map[string]any{"prompt": prompt})

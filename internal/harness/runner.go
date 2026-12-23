@@ -533,6 +533,7 @@ func (r *Runner) abortTurn(sess *session.Session, sink runtime.ModelCallSink, tu
 
 // drainModelCalls reports queued usage events of turnID until the turn's end event or a timeout.
 func (r *Runner) drainModelCalls(sink runtime.ModelCallSink, turnID string) {
+	events, _ := sink.(runtime.EventSink) // the whole stream, when the caller takes it: a denied call's result may land during the interrupt
 	deadline := time.After(drainWait)
 	for {
 		for {
@@ -546,6 +547,10 @@ func (r *Runner) drainModelCalls(sink runtime.ModelCallSink, turnID string) {
 			switch ev.Type {
 			case session.EventUsage:
 				sink.ModelCall(r.modelCall(ev))
+			case session.EventToolResult:
+				if events != nil {
+					_, _, _ = r.handle(events, ev, turnID)
+				}
 			case session.EventTurnCompleted, session.EventTurnFailed, session.EventTurnInterrupted:
 				return
 			}

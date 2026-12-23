@@ -381,8 +381,11 @@ func TestRestorePendingAfterAResumeStartedIsAbandoned(t *testing.T) {
 	if _, _, p, err := g.r.RestorePending(); !errors.Is(err, runtime.ErrSessionAbandoned) || p != nil {
 		t.Fatalf("%v %v", p, err)
 	}
-	if _, err := os.Stat(g.pendingFile()); !os.IsNotExist(err) {
-		t.Fatal("an abandoned record is dropped so the Actor can start over")
+	if _, err := os.Stat(g.pendingFile()); err != nil {
+		t.Fatalf("an abandoned record is kept: %v", err)
+	}
+	if _, _, p, err := g.r.RestorePending(); !errors.Is(err, runtime.ErrSessionAbandoned) || p != nil {
+		t.Fatalf("every call must report the abandonment: %v %v", p, err)
 	}
 }
 
@@ -688,9 +691,9 @@ func TestFailedTurnWithAQueuedApprovalLeavesNothingPending(t *testing.T) {
 	}
 	if out.Failure == nil && err == nil {
 		t.Fatalf("the failed turn must be reported: %+v", out)
-		if err := <-posted; err != nil {
-			t.Fatalf("hook request: %v", err)
-		}
+	}
+	if err := <-posted; err != nil {
+		t.Fatalf("hook request: %v", err)
 	}
 	if g.r.hasPending() {
 		t.Fatal("the failed turn left an approval pending")
@@ -735,7 +738,10 @@ func TestHookArrivingDuringCancelInterruptLeavesNothingPending(t *testing.T) {
 		posted <- err
 	}()
 	select {
-	case <-done:
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run err = %v", err)
+		}
 	case <-time.After(20 * time.Second):
 		t.Fatal("Run did not return after cancel")
 	}
